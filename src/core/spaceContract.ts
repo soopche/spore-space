@@ -6,9 +6,26 @@
  * - Разновидности и размеры деталей (0.7x .. 1.8x), напрямую влияющие на характеристики и цену сборки
  */
 
+import {
+  INITIAL_SPACE_MONEY,
+  createStarterInventory,
+  createStarterResources,
+  createStarterTech,
+  type ResourceBag,
+  type ResourceType,
+  type ShipTechLevels,
+  type SpaceInventory,
+} from './spaceEconomy';
+import {
+  createDefaultFactionRelations,
+  type FactionRelationsMap,
+  type SpaceFactionId,
+} from './spaceFactions';
+
 export type DietType = 'carnivore' | 'herbivore' | 'omnivore';
 export type AppearancePattern = 'solid' | 'spots' | 'stripes' | 'gradient' | 'biolum';
 export type SquadClass = 'infantry' | 'archer' | 'gatherer' | 'guardian' | 'flier';
+export type PlanetSizeClass = 'small' | 'medium' | 'giant';
 
 export interface CreatureAppearance {
   primaryColor: string;
@@ -222,6 +239,13 @@ export interface PlanetData {
   name: string;
   seed: number;
   biome: PlanetBiome;
+  sizeClass: PlanetSizeClass;
+  /** Радиус 3D-сферы планеты в режиме полёта (20 = малая, 40 = средняя, 75..85 = гигант) */
+  flightRadius: number;
+  resourceType: ResourceType;
+  storedResources: number;
+  storageCap: number;
+  factionId?: SpaceFactionId | null;
   gravity: number;
   skyColor: string;
   questType: AdventureQuestType;
@@ -256,7 +280,9 @@ export interface StarSystemData {
   starColor: string;
   starSize: number;
   owner: FactionOwner;
+  factionId?: SpaceFactionId | null;
   factionName: string;
+  factionColor?: string;
   planets: PlanetData[];
 }
 
@@ -273,8 +299,26 @@ export interface SpaceSaveState {
   shipLevel: number;
   shipXp: number;
   shipBuildBonusPoints: number;
+  /** Раздельный запас ДНК из Этапа 2 (не конвертируется автоматически в Деньги!) */
+  stage2DnaReserve: number;
+  /** Совместимость со старыми ссылками — синхронизируется с stage2DnaReserve */
   dnaPoints: number;
+  /** Космические Деньги */
+  money: number;
+  /** Совместимость со старыми ссылками — синхронизируется с money */
   credits: number;
+  /** 4 вида планетарных ресурсов */
+  resources: ResourceBag;
+  /** Расходники: заряды терраформирования и наборы колоний */
+  inventory: SpaceInventory;
+  /** Уровни технологий: усиленные лазеры и ускорители (1..5) */
+  tech: ShipTechLevels;
+  /** Разблокированные в редакторе детали Tier 2 и Tier 3 (ключи 'category:id') */
+  unlockedModules: string[];
+  /** Единая галактическая дипломатия по всем 6 расам */
+  factionRelations: FactionRelationsMap;
+  /** Время последнего тика пассивной добычи баз */
+  lastProductionTickAt: number;
   spaceportStage: 0 | 1 | 2 | 3;
   squad: Stage2SquadTransfer[];
   heroPartsSnapshot?: unknown[];
@@ -284,6 +328,7 @@ export interface SpaceSaveState {
   fromUrl?: string | null;
   shipConfig: ShipConfig;
   shipHullHp: number;
+  shipShield: number;
   shipEnergy: number;
   cargo: CargoItem[];
   relics: string[];
@@ -1108,10 +1153,13 @@ export function applyStage2PayloadToSave(
   baseGalaxy: StarSystemData[],
   existingSave: SpaceSaveState | null,
 ): SpaceSaveState {
-  const startingCredits = Math.max(
-    1800,
-    Math.round((payload.dnaPoints || 0) * 1.2 + (payload.pearls || 0) * 15),
-  );
+  // Важно: ДНК из Этапа 2 больше НЕ конвертируется автоматически в космические Деньги!
+  // Игрок начинает космос с фиксированной стартовой суммой Денег и сам решает, когда обменять запас ДНК (1 ДНК = 50 Денег).
+  const startingMoney = existingSave
+    ? Math.max(0, existingSave.money ?? existingSave.credits ?? INITIAL_SPACE_MONEY)
+    : INITIAL_SPACE_MONEY;
+  const importedDnaReserve = Math.max(0, Math.round(payload.dnaPoints || 0));
+
   const rawShipConfig =
     existingSave?.shipConfig ?? createShipConfigFromAppearance(payload.appearance);
   const syncedShipConfig: ShipConfig = normalizeShipConfig(
@@ -1138,7 +1186,7 @@ export function applyStage2PayloadToSave(
   });
 
   return {
-    version: 2,
+    version: 3,
     species: payload.species || 'Звёздный Пионер',
     diet: payload.diet || 'omnivore',
     appearance: payload.appearance,
@@ -1148,8 +1196,16 @@ export function applyStage2PayloadToSave(
     shipLevel: existingSave?.shipLevel ?? 1,
     shipXp: existingSave?.shipXp ?? 0,
     shipBuildBonusPoints: existingSave?.shipBuildBonusPoints ?? 0,
-    dnaPoints: payload.dnaPoints || 0,
-    credits: existingSave ? Math.max(existingSave.credits, startingCredits) : startingCredits,
+    stage2DnaReserve: importedDnaReserve,
+    dnaPoints: importedDnaReserve,
+    money: startingMoney,
+    credits: startingMoney,
+    resources: existingSave?.resources ?? createStarterResources(),
+    inventory: existingSave?.inventory ?? createStarterInventory(),
+    tech: existingSave?.tech ?? createStarterTech(),
+    unlockedModules: existingSave?.unlockedModules ?? [],
+    factionRelations: existingSave?.factionRelations ?? createDefaultFactionRelations(),
+    lastProductionTickAt: Date.now(),
     spaceportStage: existingSave?.spaceportStage ?? 0,
     squad: normalizedSquad,
     heroPartsSnapshot: payload.heroPartsSnapshot,
@@ -1159,6 +1215,7 @@ export function applyStage2PayloadToSave(
     fromUrl: payload.fromUrl ?? null,
     shipConfig: syncedShipConfig,
     shipHullHp: computed.shield,
+    shipShield: computed.shield,
     shipEnergy: computed.maxEnergy,
     cargo: existingSave?.cargo ?? [
       {
@@ -1225,10 +1282,11 @@ export function applyAdventureResultToSave(
       result.hero?.heroPartsSnapshot !== undefined
         ? result.hero.heroPartsSnapshot
         : save.heroPartsSnapshot;
-    const nextDnaPoints =
+    const nextDnaReserve =
       typeof result.hero?.dnaPoints === 'number'
-        ? Math.max(0, result.hero.dnaPoints)
-        : save.dnaPoints + Math.max(0, result.dnaLoot || 0);
+        ? Math.max(0, Math.round(result.hero.dnaPoints))
+        : (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + Math.max(0, result.dnaLoot || 0);
+    const nextMoney = (save.money ?? save.credits ?? 0) + Math.max(0, result.creditsLoot || 0);
 
     const rawSquad =
       Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
@@ -1250,10 +1308,13 @@ export function applyAdventureResultToSave(
       heroLevel: nextHeroLevel,
       stats: nextStats,
       heroPartsSnapshot: nextPartsSnapshot,
-      dnaPoints: nextDnaPoints,
-      credits: save.credits + Math.max(0, result.creditsLoot || 0),
+      stage2DnaReserve: nextDnaReserve,
+      dnaPoints: nextDnaReserve,
+      money: nextMoney,
+      credits: nextMoney,
       squad: nextSquad,
       shipHullHp: refreshedShipStats.shield,
+      shipShield: refreshedShipStats.shield,
       shipEnergy: refreshedShipStats.maxEnergy,
       // Галактика и статус захвата планет не трогаем — возвращаем корабль на орбиту родной планеты
       currentSystemId: home?.system.id ?? save.currentSystemId,
@@ -1299,6 +1360,7 @@ export function applyAdventureResultToSave(
         conquered,
         scanned: true,
         owner: conquered ? ('player' as const) : p.owner,
+        factionId: conquered ? null : p.factionId,
         colonyCount: conquered ? Math.max(1, p.colonyCount) : p.colonyCount,
         pois: p.pois.map((poi) =>
           result.status === 'victory' ? { ...poi, cleared: true } : poi,
@@ -1310,6 +1372,7 @@ export function applyAdventureResultToSave(
     return {
       ...sys,
       owner: result.planetConquered && allOwnedOrWild ? ('player' as const) : sys.owner,
+      factionId: result.planetConquered && allOwnedOrWild ? null : sys.factionId,
       factionName:
         result.planetConquered && allOwnedOrWild ? `Империя ${save.species}` : sys.factionName,
       planets: updatedPlanets,
@@ -1330,12 +1393,18 @@ export function applyAdventureResultToSave(
       ? result.squadSurvivors
       : save.squad;
 
+  const nextMoney = (save.money ?? save.credits ?? 0) + Math.max(0, result.creditsLoot || 0);
+  const nextDnaReserve =
+    (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + Math.max(0, result.dnaLoot || 0);
+
   const intermediate: SpaceSaveState = {
     ...save,
     heroLevel: nextLevel,
     heroXp: remainderXp,
-    dnaPoints: save.dnaPoints + Math.max(0, result.dnaLoot || 0),
-    credits: save.credits + Math.max(0, result.creditsLoot || 0),
+    stage2DnaReserve: nextDnaReserve,
+    dnaPoints: nextDnaReserve,
+    money: nextMoney,
+    credits: nextMoney,
     relics: nextRelics,
     cargo: nextCargo,
     squad: nextSquad,

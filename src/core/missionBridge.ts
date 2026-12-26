@@ -1,9 +1,11 @@
 import {
   AdventureToSpaceResult,
   PlanetData,
+  PlanetSizeClass,
   SpaceSaveState,
   SpaceToAdventureMission,
   Stage2ToSpacePayload,
+  StarSystemData,
   computeShipStats,
   createShipConfigFromAppearance,
   decodeBase64UrlUtf8,
@@ -11,6 +13,26 @@ import {
   normalizeShipConfig,
 } from './spaceContract';
 import { generateGalaxy } from './galaxyGenerator';
+import {
+  DEFAULT_TEST_DNA_RESERVE,
+  INITIAL_SPACE_MONEY,
+  createStarterInventory,
+  createStarterResources,
+  createStarterTech,
+  getColonyStorageCap,
+  getPlanetResourceType,
+  normalizeInventory,
+  normalizeResources,
+  normalizeTech,
+} from './spaceEconomy';
+import {
+  FACTION_CATALOG,
+  SPACE_FACTION_IDS,
+  SpaceFactionId,
+  createDefaultFactionRelations,
+  normalizeFactionRelations,
+  syncGalaxyOwnersWithRelations,
+} from './spaceFactions';
 
 const envObj = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
 
@@ -72,22 +94,175 @@ export function clearUrlHash(): void {
   }
 }
 
+function inferSizeClassFromLegacyPlanet(planet: Partial<PlanetData>): {
+  sizeClass: PlanetSizeClass;
+  flightRadius: number;
+} {
+  if (planet.sizeClass === 'small' || planet.sizeClass === 'medium' || planet.sizeClass === 'giant') {
+    const defaultR = planet.sizeClass === 'small' ? 20 : planet.sizeClass === 'giant' ? 80 : 40;
+    return {
+      sizeClass: planet.sizeClass,
+      flightRadius: typeof planet.flightRadius === 'number' && planet.flightRadius >= 15 ? planet.flightRadius : defaultR,
+    };
+  }
+  if (planet.isHomeworld) {
+    return { sizeClass: 'medium', flightRadius: 40 };
+  }
+  const r = planet.radius ?? 1.4;
+  if (r < 1.2) return { sizeClass: 'small', flightRadius: 20 };
+  if (r > 1.75) return { sizeClass: 'giant', flightRadius: 78 };
+  return { sizeClass: 'medium', flightRadius: 40 };
+}
+
+/**
+ * Безопасная миграция старых сохранений `evo_space_save_v1` (v1/v2 -> v3):
+ * подставляет дефолты для 4 ресурсов, инвентаря, технологий, дипломатии 6 рас,
+ * классов размера планет и раздельного запаса ДНК, не ломая прогресс игрока.
+ */
+export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
+  if (!rawInput || typeof rawInput !== 'object') return null;
+  const parsed = rawInput as Partial<SpaceSaveState>;
+  if (!Array.isArray(parsed.galaxy) || parsed.galaxy.length === 0) {
+    return null;
+  }
+
+  const appearance = parsed.appearance ?? {
+    primaryColor: '#E87A30',
+    secondaryColor: '#F5C242',
+    patternColor: '#48BFE3',
+    pattern: 'stripes' as const,
+  };
+  const stats = parsed.stats ?? {
+    physique: 20,
+    agility: 20,
+    stamina: 20,
+    health: 20,
+    intellect: 20,
+    leadership: 20,
+  };
+  const shipConfig = normalizeShipConfig(parsed.shipConfig, appearance);
+  const shipStats = computeShipStats(shipConfig, stats);
+
+  const money = Math.max(0, Math.round(parsed.money ?? parsed.credits ?? INITIAL_SPACE_MONEY));
+  const stage2DnaReserve = Math.max(
+    0,
+    Math.round(parsed.stage2DnaReserve ?? parsed.dnaPoints ?? DEFAULT_TEST_DNA_RESERVE),
+  );
+  const factionRelations = normalizeFactionRelations(parsed.factionRelations);
+
+  // Мигрируем системы и планеты: заполняем sizeClass, flightRadius, resourceType, storageCap, factionId
+  const migratedGalaxyRaw: StarSystemData[] = parsed.galaxy.map((sys, sysIdx) => {
+    let sysFactionId: SpaceFactionId | null =
+      sys.factionId && SPACE_FACTION_IDS.includes(sys.factionId) ? sys.factionId : null;
+    if (!sysFactionId && sys.owner !== 'player' && sys.owner !== 'wild') {
+      // Для старых сохранений мягко привязываем старые фракции к 6 новым расам
+      sysFactionId =
+        sys.owner === 'hostile'
+          ? sysIdx % 2 === 0
+            ? 'zark'
+            : 'kron'
+          : SPACE_FACTION_IDS[(sysIdx + 1) % SPACE_FACTION_IDS.length];
+    }
+    const factionDef = sysFactionId ? FACTION_CATALOG[sysFactionId] : null;
+
+    const migratedPlanets: PlanetData[] = (sys.planets || []).map((pl) => {
+      const { sizeClass, flightRadius } = inferSizeClassFromLegacyPlanet(pl);
+      const resourceType =
+        pl.resourceType || getPlanetResourceType(pl.biome || 'lush', sizeClass, pl.seed || 1);
+      const storageCap =
+        typeof pl.storageCap === 'number' && pl.storageCap > 0
+          ? pl.storageCap
+          : getColonyStorageCap(sizeClass);
+      const storedResources =
+        typeof pl.storedResources === 'number' && pl.storedResources >= 0
+          ? Math.min(storageCap, pl.storedResources)
+          : pl.owner === 'player'
+            ? 3
+            : 0;
+
+      const plFactionId: SpaceFactionId | null =
+        pl.owner === 'player' || pl.owner === 'wild'
+          ? null
+          : pl.factionId && SPACE_FACTION_IDS.includes(pl.factionId)
+            ? pl.factionId
+            : sysFactionId;
+
+      return {
+        ...pl,
+        sizeClass,
+        flightRadius,
+        resourceType,
+        storageCap,
+        storedResources,
+        factionId: plFactionId,
+      };
+    });
+
+    return {
+      ...sys,
+      factionId: sysFactionId,
+      factionName: factionDef ? factionDef.name : sys.factionName || 'Дикий сектор',
+      factionColor:
+        sys.factionColor ||
+        (sys.owner === 'player' ? '#54B878' : factionDef ? factionDef.color : '#A5B8C8'),
+      planets: migratedPlanets,
+    };
+  });
+
+  const syncedGalaxy = syncGalaxyOwnersWithRelations(migratedGalaxyRaw, factionRelations);
+
+  return {
+    version: 3,
+    species: parsed.species || 'Звёздный Пионер',
+    diet: parsed.diet || 'omnivore',
+    appearance,
+    heroLevel: Math.max(1, parsed.heroLevel ?? 15),
+    heroXp: Math.max(0, parsed.heroXp ?? 0),
+    stats,
+    shipLevel: Math.max(1, parsed.shipLevel ?? 1),
+    shipXp: Math.max(0, parsed.shipXp ?? 0),
+    shipBuildBonusPoints: Math.max(0, parsed.shipBuildBonusPoints ?? 0),
+    stage2DnaReserve,
+    dnaPoints: stage2DnaReserve,
+    money,
+    credits: money,
+    resources: normalizeResources(parsed.resources),
+    inventory: normalizeInventory(parsed.inventory),
+    tech: normalizeTech(parsed.tech),
+    unlockedModules: Array.isArray(parsed.unlockedModules) ? parsed.unlockedModules : [],
+    factionRelations,
+    lastProductionTickAt:
+      typeof parsed.lastProductionTickAt === 'number' ? parsed.lastProductionTickAt : Date.now(),
+    spaceportStage: parsed.spaceportStage ?? 0,
+    squad: Array.isArray(parsed.squad) ? parsed.squad : [],
+    heroPartsSnapshot: parsed.heroPartsSnapshot,
+    room: parsed.room ?? null,
+    isHost: parsed.isHost ?? false,
+    playerName: parsed.playerName ?? null,
+    fromUrl: parsed.fromUrl ?? null,
+    shipConfig,
+    shipHullHp: Math.max(1, Math.min(shipStats.shield, parsed.shipHullHp ?? shipStats.shield)),
+    shipShield: Math.max(0, Math.min(shipStats.shield, parsed.shipShield ?? shipStats.shield)),
+    shipEnergy: Math.max(0, Math.min(shipStats.maxEnergy, parsed.shipEnergy ?? shipStats.maxEnergy)),
+    cargo: Array.isArray(parsed.cargo) ? parsed.cargo : [],
+    relics: Array.isArray(parsed.relics) ? parsed.relics : [],
+    galaxy: syncedGalaxy,
+    currentSystemId: parsed.currentSystemId || syncedGalaxy[0].id,
+    currentPlanetId: parsed.currentPlanetId || syncedGalaxy[0].planets[0].id,
+    processedMissionIds: Array.isArray(parsed.processedMissionIds)
+      ? parsed.processedMissionIds
+      : [],
+    lastMode: parsed.lastMode || 'spaceport',
+  };
+}
+
 export function loadSpaceSave(): SpaceSaveState | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
     const raw = window.localStorage.getItem(SPACE_SAVE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as SpaceSaveState;
-    if (!parsed || !Array.isArray(parsed.galaxy) || parsed.galaxy.length === 0) {
-      return null;
-    }
-    return {
-      ...parsed,
-      shipLevel: Math.max(1, parsed.shipLevel ?? 1),
-      shipXp: Math.max(0, parsed.shipXp ?? 0),
-      shipBuildBonusPoints: Math.max(0, parsed.shipBuildBonusPoints ?? 0),
-      shipConfig: normalizeShipConfig(parsed.shipConfig, parsed.appearance),
-    };
+    const parsed = JSON.parse(raw);
+    return migrateSpaceSave(parsed);
   } catch {
     return null;
   }
@@ -132,7 +307,7 @@ export function createDefaultTestSave(): SpaceSaveState {
   const shipStats = computeShipStats(shipConfig, stats);
 
   return {
-    version: 2,
+    version: 3,
     species,
     diet: 'omnivore',
     appearance,
@@ -142,8 +317,16 @@ export function createDefaultTestSave(): SpaceSaveState {
     shipLevel: 1,
     shipXp: 0,
     shipBuildBonusPoints: 0,
-    dnaPoints: 1320,
-    credits: 2200,
+    stage2DnaReserve: DEFAULT_TEST_DNA_RESERVE,
+    dnaPoints: DEFAULT_TEST_DNA_RESERVE,
+    money: INITIAL_SPACE_MONEY,
+    credits: INITIAL_SPACE_MONEY,
+    resources: createStarterResources(),
+    inventory: createStarterInventory(),
+    tech: createStarterTech(),
+    unlockedModules: [],
+    factionRelations: createDefaultFactionRelations(),
+    lastProductionTickAt: Date.now(),
     spaceportStage: 0,
     squad: [
       {
@@ -203,6 +386,7 @@ export function createDefaultTestSave(): SpaceSaveState {
     fromUrl: STAGE2_URL,
     shipConfig,
     shipHullHp: shipStats.shield,
+    shipShield: shipStats.shield,
     shipEnergy: shipStats.maxEnergy,
     cargo: [
       {
@@ -236,7 +420,7 @@ export function buildHomeVisitMission(
   planet: PlanetData,
   returnUrl: string,
 ): SpaceToAdventureMission {
-  const accumulatedDna = Math.max(0, Math.round(save.dnaPoints || 0));
+  const accumulatedDna = Math.max(0, Math.round(save.stage2DnaReserve ?? save.dnaPoints ?? 0));
   return {
     mode: 'home_visit',
     missionInstanceId: `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,

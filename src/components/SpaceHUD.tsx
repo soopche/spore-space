@@ -16,6 +16,9 @@ import {
   Shield,
   Terminal,
   RotateCcw,
+  Radio,
+  ShoppingBag,
+  Dna,
 } from 'lucide-react';
 import {
   AdventureToSpaceResult,
@@ -27,6 +30,7 @@ import {
   getShipBuildBudget,
   getSquadRoleLabel,
 } from '../core/spaceContract';
+import { RESOURCE_META, RESOURCE_TYPES } from '../core/spaceEconomy';
 import { STAGE2_URL } from '../core/missionBridge';
 import { spaceAudio } from '../core/audioEngine';
 
@@ -40,9 +44,15 @@ interface SpaceHUDProps {
   onChangeMode: (next: SpaceGameMode) => void;
   onTogglePause: () => void;
   onCloseMissionResult: () => void;
+  onOpenDnaConverter: () => void;
+  onOpenDiplomacy: () => void;
+  onOpenShop: () => void;
   onResetEmpire: () => void;
   onReturnTitle: () => void;
   onDevAddCredits: () => void;
+  onDevAddAllResources: () => void;
+  onDevAddDnaReserve: () => void;
+  onDevResetAllWars: () => void;
   onDevCompleteSpaceport: () => void;
   onDevRaisePlanetT: () => void;
   onDevUpgradeShip: () => void;
@@ -59,9 +69,15 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
   onChangeMode,
   onTogglePause,
   onCloseMissionResult,
+  onOpenDnaConverter,
+  onOpenDiplomacy,
+  onOpenShop,
   onResetEmpire,
   onReturnTitle,
   onDevAddCredits,
+  onDevAddAllResources,
+  onDevAddDnaReserve,
+  onDevResetAllWars,
   onDevCompleteSpaceport,
   onDevRaisePlanetT,
   onDevUpgradeShip,
@@ -75,6 +91,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
   const captainBonuses = computeCaptainBonuses(save.stats);
   const canFlySpace = save.spaceportStage >= 3;
 
+  const shieldPct = Math.min(100, Math.round((save.shipShield / Math.max(1, shipStats.shield)) * 100));
   const hullPct = Math.min(100, Math.round((save.shipHullHp / Math.max(1, shipStats.shield)) * 100));
   const energyPct = Math.min(
     100,
@@ -102,10 +119,9 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
 
   return (
     <>
-      {/* Верхняя левая панель игрока (в духе скриншота 1 Игры 2) */}
-      <div className="pointer-events-none fixed left-4 top-3.5 z-30 flex items-center gap-2.5">
-        <div className="pointer-events-auto hud-panel rounded-2xl px-3.5 py-2 flex items-center gap-3.5">
-          {/* Значок вида в цветах существа */}
+      {/* Верхняя левая панель игрока (в стиле Stage 2) */}
+      <div className="pointer-events-none fixed left-4 top-3 z-30 flex items-center gap-2.5">
+        <div className="pointer-events-auto hud-panel rounded-2xl px-3 py-2 flex items-center gap-3">
           <div
             className="w-9 h-9 rounded-xl flex items-center justify-center border border-white/25 shrink-0"
             style={{
@@ -122,9 +138,9 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
             </svg>
           </div>
 
-          <div className="min-w-[164px] space-y-1">
+          <div className="min-w-[186px] space-y-1">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-display font-bold text-[#EAF4FA] truncate max-w-[128px]">
+              <span className="font-display font-bold text-[#EAF4FA] truncate max-w-[120px]">
                 {save.species}
               </span>
               <span
@@ -136,8 +152,20 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
               </span>
             </div>
 
-            {/* Щит/корпус и энергия */}
-            <div className="grid grid-cols-2 gap-2">
+            {/* Щит, корпус и энергия */}
+            <div className="grid grid-cols-3 gap-1.5">
+              <div>
+                <div className="h-1.5 rounded-full bg-[#0E1924] overflow-hidden">
+                  <div
+                    className="h-full bg-[#48BFE3] transition-all"
+                    style={{ width: `${shieldPct}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[8px] text-[#8ECAE6] mt-0.5 hud-num">
+                  <span>ЩИТ</span>
+                  <span>{Math.round(save.shipShield)}</span>
+                </div>
+              </div>
               <div>
                 <div className="h-1.5 rounded-full bg-[#0E1924] overflow-hidden">
                   <div
@@ -145,11 +173,9 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                     style={{ width: `${hullPct}%` }}
                   />
                 </div>
-                <div className="flex justify-between text-[9px] text-[#8FAEC4] mt-0.5 hud-num">
-                  <span>ЩИТ</span>
-                  <span>
-                    {Math.round(save.shipHullHp)}/{shipStats.shield}
-                  </span>
+                <div className="flex justify-between text-[8px] text-[#8FAEC4] mt-0.5 hud-num">
+                  <span>КОРП</span>
+                  <span>{Math.round(save.shipHullHp)}</span>
                 </div>
               </div>
               <div>
@@ -159,33 +185,61 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                     style={{ width: `${energyPct}%` }}
                   />
                 </div>
-                <div className="flex justify-between text-[9px] text-[#8FAEC4] mt-0.5 hud-num">
+                <div className="flex justify-between text-[8px] text-[#8FAEC4] mt-0.5 hud-num">
                   <span>ЭН.</span>
-                  <span>
-                    {Math.round(save.shipEnergy)}/{shipStats.maxEnergy}
-                  </span>
+                  <span>{Math.round(save.shipEnergy)}</span>
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="hidden md:block border-l border-[#48BFE3]/25 pl-3">
+          <div className="hidden xl:block border-l border-[#48BFE3]/25 pl-3">
             <div className="text-[11px] font-display font-semibold text-[#8ECAE6] whitespace-nowrap">
               {modeLabel[mode]}
             </div>
             <div className="text-[10px] text-[#7E9CB2] whitespace-nowrap">
-              Сборка: {getShipBuildBudget(save.shipLevel, save.shipBuildBonusPoints)} очк. · Отряд:{' '}
-              {save.squad.length} · Планет: {ownedPlanetsCount}
+              Сборка: {getShipBuildBudget(save.shipLevel, save.shipBuildBonusPoints)} очк. · Планет:{' '}
+              {ownedPlanetsCount}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Верхняя правая группа: золотой счётчик кредитов + круглые иконки (строго по скриншотам 1 и 3!) */}
-      <div className="pointer-events-none fixed right-4 top-3.5 z-30 flex items-center gap-2">
+      {/* Верхняя правая группа: Деньги + 4 ресурса + Обмен ДНК + круглые иконки */}
+      <div className="pointer-events-none fixed right-4 top-3 z-30 flex items-center gap-1.5 flex-wrap justify-end max-w-[68vw]">
+        {/* Компактная полоска 4 планетарных ресурсов */}
         <div
-          className="pointer-events-auto hud-panel rounded-full px-3.5 py-1.5 flex items-center gap-2"
-          title="Космо-кредиты империи"
+          data-testid="hud-resources-bar"
+          className="pointer-events-auto hidden lg:flex hud-panel rounded-full px-3 py-1.5 items-center gap-2.5"
+          title="4 планетарных ресурса империи"
+        >
+          {RESOURCE_TYPES.map((rk) => {
+            const meta = RESOURCE_META[rk];
+            return (
+              <div
+                key={rk}
+                className="flex items-center gap-1 text-xs"
+                title={meta.name}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/25"
+                  style={{ backgroundColor: meta.color }}
+                />
+                <span
+                  data-testid={`hud-res-${rk}`}
+                  className="hud-num font-bold text-[#EAF4FA]"
+                >
+                  {save.resources[rk]}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Золотой счётчик Денег */}
+        <div
+          className="pointer-events-auto hud-panel rounded-full px-3 py-1.5 flex items-center gap-1.5"
+          title="Космические Деньги"
         >
           <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
             <polygon
@@ -199,11 +253,62 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
             data-testid="credits-counter"
             className="hud-num font-extrabold text-sm text-[#F5C242]"
           >
-            {save.credits}
+            {save.money}
           </span>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-1.5">
+        {/* Кнопка обмена ДНК (Этап 2 -> Космические Деньги, 1 ДНК = 50 Денег) */}
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="open-dna-converter-btn"
+          title="Обмен ДНК (1 ДНК = 50 Денег)"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            spaceAudio.playClick();
+            onOpenDnaConverter();
+          }}
+          className="pointer-events-auto hud-panel hover:border-[#54B878] rounded-full px-2.5 py-1.5 flex items-center gap-1.5 text-xs font-display font-bold text-[#54B878] hover:text-[#89F0B0] transition-colors cursor-pointer"
+        >
+          <Dna className="w-3.5 h-3.5 shrink-0" />
+          <span className="hud-num">{save.stage2DnaReserve}</span>
+          <span className="hidden sm:inline text-[10px] text-[#9EC7B2]">ДНК</span>
+        </button>
+
+        {/* Круглые иконки навигации */}
+        <div className="pointer-events-auto flex items-center gap-1">
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="hud-diplomacy-btn"
+            title="Связь с 6 космическими расами [T]"
+            aria-label="Связь с космическими расами"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              spaceAudio.playClick();
+              onOpenDiplomacy();
+            }}
+            className="w-9 h-9 rounded-full hud-panel hover:border-[#F5C242] flex items-center justify-center text-[#CFE4F2] hover:text-[#F5C242] transition-colors cursor-pointer"
+          >
+            <Radio className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="hud-shop-btn"
+            title="Магазин «Снаряжение и Строения»"
+            aria-label="Магазин снаряжения и строений"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              spaceAudio.playClick();
+              onOpenShop();
+            }}
+            className="w-9 h-9 rounded-full hud-panel hover:border-[#F5C242] flex items-center justify-center text-[#CFE4F2] hover:text-[#F5C242] transition-colors cursor-pointer"
+          >
+            <ShoppingBag className="w-4 h-4" />
+          </button>
+
           <button
             type="button"
             tabIndex={-1}
@@ -222,7 +327,12 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
           <button
             type="button"
             tabIndex={-1}
-            title={canFlySpace ? 'Звёздная карта галактики' : 'Постройте космодром (3/3), чтобы открыть галактику'}
+            data-testid="hud-galaxy-btn"
+            title={
+              canFlySpace
+                ? 'Звёздная карта галактики'
+                : 'Постройте космодром (3/3), чтобы открыть галактику'
+            }
             aria-label="Звёздная карта галактики"
             disabled={!canFlySpace}
             onClick={(e) => {
@@ -244,6 +354,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
           <button
             type="button"
             tabIndex={-1}
+            data-testid="hud-builder-btn"
             title={canFlySpace ? 'Редактор корабля' : 'Доступно после 3-го этапа космодрома'}
             aria-label="Редактор корабля"
             disabled={!canFlySpace}
@@ -310,10 +421,13 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         </div>
       </div>
 
-      {/* Аккуратная свёрнутая кнопка Dev в углу (по ТЗ) */}
+      {/* Свёрнутая кнопка Dev в левом нижнем углу */}
       <div className="fixed left-4 bottom-4 z-30">
         {showDevMenu && (
-          <div className="mb-2 hud-panel-solid rounded-xl p-2.5 w-[238px] space-y-1.5">
+          <div
+            data-testid="dev-menu-panel"
+            className="mb-2 hud-panel-solid rounded-xl p-2.5 w-[252px] space-y-1.5"
+          >
             <div className="flex items-center justify-between text-[11px] font-display font-bold text-[#8ECAE6] px-1 pb-1 border-b border-[#48BFE3]/25">
               <span>Инструменты Dev</span>
               <button
@@ -333,7 +447,37 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
               }}
               className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#F5C242] cursor-pointer"
             >
-              +5000 кредитов
+              +5000 Денег
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onDevAddAllResources();
+                setShowDevMenu(false);
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#B57BFF] cursor-pointer"
+            >
+              +20 всех 4 ресурсов
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onDevAddDnaReserve();
+                setShowDevMenu(false);
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#54B878] cursor-pointer"
+            >
+              +100 ДНК (в запас)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onDevResetAllWars();
+                setShowDevMenu(false);
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#8ECAE6] cursor-pointer"
+            >
+              Сбросить войну со всеми расами
             </button>
             <button
               type="button"
@@ -341,7 +485,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                 onDevCompleteSpaceport();
                 setShowDevMenu(false);
               }}
-              className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#54B878] cursor-pointer"
+              className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#69D18F] cursor-pointer"
             >
               Построить космодром сразу
             </button>
@@ -379,6 +523,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         )}
         <button
           type="button"
+          data-testid="dev-menu-btn"
           onClick={() => setShowDevMenu((v) => !v)}
           aria-expanded={showDevMenu}
           className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#13212E]/90 hover:bg-[#1E3345] border border-[#48BFE3]/40 text-[11px] font-display font-semibold text-[#8ECAE6] cursor-pointer"
@@ -388,16 +533,16 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         </button>
       </div>
 
-      {/* Уведомление-тост (в стиле уведомлений Игры 2) */}
+      {/* Уведомление-тост */}
       {toast && (
-        <div className="pointer-events-none fixed top-[70px] left-1/2 -translate-x-1/2 z-40 px-4">
+        <div className="pointer-events-none fixed top-[68px] left-1/2 -translate-x-1/2 z-40 px-4">
           <div className="hud-panel-solid rounded-full px-4 py-1.5 text-xs font-medium text-[#EAF4FA] text-center shadow-lg max-w-[90vw]">
             {toast}
           </div>
         </div>
       )}
 
-      {/* МОДАЛКА ОТРЯДА, ТРЮМА И КАПИТАНА (по скриншоту 2!) */}
+      {/* МОДАЛКА ОТРЯДА, ТРЮМА И КАПИТАНА */}
       {showSquadModal && (
         <div
           className="fixed inset-0 z-50 bg-[#050C12]/75 flex items-center justify-center p-4"
@@ -424,7 +569,6 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
               </button>
             </div>
 
-            {/* 3 вкладки как на скриншоте 2 */}
             <div className="grid grid-cols-3 gap-2 px-5 pt-3.5">
               {(
                 [
@@ -478,9 +622,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                         </div>
                         <div className="text-xs text-[#9AB6CA]">
                           {getSquadRoleLabel(unit.role)} · Ур.{unit.level} · HP{' '}
-                          <span className="hud-num text-[#54B878] font-semibold">
-                            {unit.maxHp}
-                          </span>
+                          <span className="hud-num text-[#54B878] font-semibold">{unit.maxHp}</span>
                         </div>
                       </div>
                       <div className="text-xs text-[#F5C242] font-display font-bold">
@@ -498,6 +640,37 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
 
               {squadTab === 'cargo' && (
                 <div className="space-y-4">
+                  {/* 4 ресурса в трюме */}
+                  <div>
+                    <div className="text-xs font-display font-semibold text-[#F5C242] mb-2">
+                      Планетарные ресурсы (для улучшений и дипломатии)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {RESOURCE_TYPES.map((rk) => {
+                        const meta = RESOURCE_META[rk];
+                        return (
+                          <div
+                            key={rk}
+                            className="bg-[#12202C] border border-[#48BFE3]/25 rounded-xl p-2.5 flex items-center justify-between"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-3 h-3 rounded-full shrink-0"
+                                style={{ backgroundColor: meta.color }}
+                              />
+                              <span className="text-xs font-semibold text-[#EAF4FA] truncate">
+                                {meta.name}
+                              </span>
+                            </div>
+                            <span className="hud-num font-bold text-sm" style={{ color: meta.color }}>
+                              {save.resources[rk]}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div>
                     <div className="text-xs font-display font-semibold text-[#8ECAE6] mb-2 flex items-center gap-1.5">
                       <Package className="w-4 h-4" />
@@ -528,11 +701,6 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                           </span>
                         </div>
                       ))}
-                      {save.cargo.length === 0 && (
-                        <div className="text-xs text-[#8DAAC0] col-span-2 py-4 text-center">
-                          Трюм пуст. Используйте Луч захвата [2] на орбите планеты.
-                        </div>
-                      )}
                     </div>
                   </div>
 
@@ -563,8 +731,8 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                         {save.species} · {getDietLabel(save.diet)}
                       </div>
                       <div className="text-xs text-[#8DAAC0]">
-                        Уровень капитана {save.heroLevel} · Опыт {save.heroXp}/1000 · ДНК:{' '}
-                        {save.dnaPoints}
+                        Уровень капитана {save.heroLevel} · Опыт {save.heroXp}/1000 · Запас ДНК:{' '}
+                        {save.stage2DnaReserve}
                       </div>
                     </div>
                     <Shield className="w-6 h-6 text-[#48BFE3]" />
@@ -604,7 +772,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         </div>
       )}
 
-      {/* МОДАЛКА ИТОГОВ ВЫСАДКИ (при возврате по #result= или Dev-тесте) */}
+      {/* МОДАЛКА ИТОГОВ ВЫСАДКИ */}
       {missionResult && (
         <div
           className="fixed inset-0 z-50 bg-[#050C12]/80 flex items-center justify-center p-4"
@@ -640,7 +808,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
 
             <div className="grid grid-cols-3 gap-2 text-center">
               <div className="bg-[#111E2A] rounded-xl p-2.5">
-                <div className="text-[11px] text-[#8DAAC0]">Кредиты</div>
+                <div className="text-[11px] text-[#8DAAC0]">Деньги</div>
                 <div className="hud-num font-extrabold text-base text-[#F5C242]">
                   +{missionResult.result.creditsLoot}
                 </div>
@@ -652,7 +820,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                 </div>
               </div>
               <div className="bg-[#111E2A] rounded-xl p-2.5">
-                <div className="text-[11px] text-[#8DAAC0]">ДНК</div>
+                <div className="text-[11px] text-[#8DAAC0]">ДНК (запас)</div>
                 <div className="hud-num font-extrabold text-base text-[#54B878]">
                   +{missionResult.result.dnaLoot}
                 </div>
@@ -688,7 +856,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         </div>
       )}
 
-      {/* МЕНЮ ПАУЗЫ (со ссылкой «← Родная планета (Этап 2)») */}
+      {/* МЕНЮ ПАУЗЫ */}
       {paused && (
         <div
           className="fixed inset-0 z-50 bg-[#050C12]/80 flex items-center justify-center p-4"
@@ -749,7 +917,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
             </button>
 
             <p className="text-[11px] text-[#7D9BB0] text-center pt-1 leading-relaxed">
-              WASD — полёт · Колесо / Q,E — высота · 1–7 — инструменты · Пробел/Клик — применить · Esc — пауза
+              WASD — полёт/стрейф · Space ↑ / Z ↓ — высота · Shift — форсаж · Мышь/ЛКМ — 3D-прицел и огонь · E — сбор · T — дипломатия · 1–7 — инструменты · Esc — пауза
             </p>
           </div>
         </div>

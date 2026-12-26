@@ -1,6 +1,10 @@
 /**
  * Чистая векторная физика полёта по 3D-сфере без полюсных блокировок и срывов курса.
- * Хранит положение на единичной сфере как ортонормированную пару (normal, forward).
+ * Поддерживает:
+ * - WASD: полёт вперёд/назад и стрейф влево/вправо вдоль поверхности сферы относительно камеры;
+ * - Пробел (Space) / Z: плавный подъём и снижение над планетой с безопасными границами;
+ * - Shift: форсаж (ускорение), зависящий от уровня Ускорителей;
+ * - Поворот курса стрелками / мышью без потери ориентации даже над полюсами.
  */
 
 export interface Vec3Like {
@@ -12,8 +16,9 @@ export interface Vec3Like {
 export interface SphericalFlightState {
   normal: Vec3Like; // Единичный вектор от центра планеты к кораблю
   forward: Vec3Like; // Единичный касательный вектор носа корабля
-  speed: number; // Текущая угловая скорость (рад/с)
-  turnRate: number; // Текущая скорость разворота (рад/с)
+  speed: number; // Текущая продольная угловая скорость (рад/с)
+  strafeSpeed: number; // Текущая боковая угловая скорость стрейфа (рад/с)
+  turnRate: number; // Текущая скорость разворота курса (рад/с)
   altitude: number; // Высота над поверхностью
 }
 
@@ -48,7 +53,11 @@ function rotateAroundAxis(v: Vec3Like, axis: Vec3Like, angle: number): Vec3Like 
   };
 }
 
-export function createInitialFlightState(lat = 0.25, lon = 0.4, altitude = 5.0): SphericalFlightState {
+export function createInitialFlightState(
+  lat = 0.25,
+  lon = 0.4,
+  altitude = 7.6,
+): SphericalFlightState {
   const cosLat = Math.cos(lat);
   const normal = normalize({
     x: cosLat * Math.cos(lon),
@@ -56,7 +65,6 @@ export function createInitialFlightState(lat = 0.25, lon = 0.4, altitude = 5.0):
     z: cosLat * Math.sin(lon),
   });
   const worldNorth = { x: 0, y: 1, z: 0 };
-  // Касательный вектор на север
   const proj = dot(worldNorth, normal);
   const forward = normalize({
     x: worldNorth.x - normal.x * proj,
@@ -67,6 +75,7 @@ export function createInitialFlightState(lat = 0.25, lon = 0.4, altitude = 5.0):
     normal,
     forward,
     speed: 0,
+    strafeSpeed: 0,
     turnRate: 0,
     altitude,
   };
@@ -74,31 +83,49 @@ export function createInitialFlightState(lat = 0.25, lon = 0.4, altitude = 5.0):
 
 export interface FlightInput {
   throttle: number; // -1..+1 (W/S)
-  turn: number; // -1 (вправо D) .. +1 (влево A)
-  altDelta: number; // -1..+1 (Q/E)
-  maxAngularSpeed: number; // рад/с
+  strafe?: number; // -1 (влево A) .. +1 (вправо D)
+  turn: number; // -1 (вправо) .. +1 (влево)
+  altDelta: number; // -1 (снижение Z) .. +1 (подъём Space)
+  maxAngularSpeed: number; // рад/с (масштабируется к радиусу планеты)
   maxTurnSpeed: number; // рад/с
+  boostMultiplier?: number; // >= 1 (при зажатом Shift и наличии энергии форсажа)
+  minAltitude?: number; // безопасный нижний предел над сферой
+  maxAltitude?: number; // верхний орбитальный предел
+  altSpeed?: number; // скорость подъёма/снижения (ед/с)
   dt: number;
 }
 
 /**
  * Шаг движения корабля по сфере:
- * - поворот вокруг нормали сферы (A/D) всегда поворачивает нос корабля точно влево/вправо;
- * - движение вперёд/назад (W/S) всегда вращает (normal, forward) вокруг локальной правой оси,
- *   поэтому корабль всегда летит строго туда, куда смотрит нос — даже через полюса!
+ * - поворот вокруг нормали сферы (стрелки / ПКМ) плавно поворачивает курс влево/вправо;
+ * - движение вперёд/назад (W/S) вращает (normal, forward) вокруг локальной левой оси;
+ * - стрейф влево/вправо (A/D) вращает normal вокруг оси forward (движение по касательной вбок);
+ * - Space / Z плавно меняют высоту орбиты в безопасных пределах [minAltitude, maxAltitude].
  */
 export function stepSphericalFlight(
   state: SphericalFlightState,
   input: FlightInput,
 ): SphericalFlightState {
   const dt = Math.min(Math.max(input.dt, 0.001), 0.05);
-  const accelAlpha = 1 - Math.exp(-8.5 * dt);
-  const turnAlpha = 1 - Math.exp(-10 * dt);
+  const boostMult = Math.max(1.0, input.boostMultiplier ?? 1.0);
+  const accelAlpha = 1 - Math.exp(-9.0 * dt);
+  const turnAlpha = 1 - Math.exp(-11.0 * dt);
 
-  const targetSpeed = input.throttle * input.maxAngularSpeed;
+  const rawThrottle = input.throttle || 0;
+  const rawStrafe = input.strafe || 0;
+  // Нормализуем диагональ W+D чтобы корабль не ускорялся сверх лимита по диагонали
+  const planarLen = Math.hypot(rawThrottle, rawStrafe);
+  const normThrottle = planarLen > 1 ? rawThrottle / planarLen : rawThrottle;
+  const normStrafe = planarLen > 1 ? rawStrafe / planarLen : rawStrafe;
+
+  const targetSpeed = normThrottle * input.maxAngularSpeed * boostMult;
   const speed = state.speed + (targetSpeed - state.speed) * accelAlpha;
 
-  const targetTurn = input.turn * input.maxTurnSpeed;
+  const targetStrafe = normStrafe * input.maxAngularSpeed * 0.88 * boostMult;
+  const prevStrafe = state.strafeSpeed ?? 0;
+  const strafeSpeed = prevStrafe + (targetStrafe - prevStrafe) * accelAlpha;
+
+  const targetTurn = (input.turn || 0) * input.maxTurnSpeed;
   const turnRate = state.turnRate + (targetTurn - state.turnRate) * turnAlpha;
 
   let normal = normalize(state.normal);
@@ -117,8 +144,7 @@ export function stepSphericalFlight(
     z: forward.z - normal.z * fDotN,
   });
 
-  // 2. Движение вперёд/назад по дуге большого круга
-  // Ось вращения = normal × forward (левая ось); положительный угол поворачивает normal в сторону forward!
+  // 2. Движение вперёд/назад по дуге большого круга (W/S)
   if (Math.abs(speed) > 1e-5) {
     const pitchAxis = normalize(cross(normal, forward));
     const arcAngle = speed * dt;
@@ -132,12 +158,29 @@ export function stepSphericalFlight(
     });
   }
 
-  const altitude = Math.max(2.6, Math.min(9.5, state.altitude + input.altDelta * 5.0 * dt));
+  // 3. Стрейф влево/вправо вдоль поверхности сферы (A/D)
+  // Ось вращения = forward; положительный угол поворачивает normal к right = forward × normal!
+  if (Math.abs(strafeSpeed) > 1e-5) {
+    const strafeAngle = strafeSpeed * dt;
+    normal = normalize(rotateAroundAxis(normal, forward, strafeAngle));
+    const fDotN3 = dot(forward, normal);
+    forward = normalize({
+      x: forward.x - normal.x * fDotN3,
+      y: forward.y - normal.y * fDotN3,
+      z: forward.z - normal.z * fDotN3,
+    });
+  }
+
+  const minAlt = input.minAltitude ?? 2.6;
+  const maxAlt = input.maxAltitude ?? 18.0;
+  const altSpeed = input.altSpeed ?? 7.0;
+  const altitude = Math.max(minAlt, Math.min(maxAlt, state.altitude + input.altDelta * altSpeed * dt));
 
   return {
     normal,
     forward,
     speed,
+    strafeSpeed,
     turnRate,
     altitude,
   };

@@ -16,6 +16,8 @@ import {
   Sparkles,
   Minus,
   Plus,
+  Lock,
+  Dna,
 } from 'lucide-react';
 import {
   CoreStats,
@@ -38,6 +40,16 @@ import {
   getShipXpToNextLevel,
 } from '../core/spaceContract';
 import {
+  RESOURCE_META,
+  RESOURCE_TYPES,
+  ResourceBag,
+  ShipTechLevels,
+  SpaceInventory,
+  canAffordCost,
+  getShipModuleUnlockCost,
+  makeModuleUnlockKey,
+} from '../core/spaceEconomy';
+import {
   createStarfieldPoints,
   createStudioRenderer,
   disposeObject3D,
@@ -45,6 +57,7 @@ import {
 } from '../three/webglUtils';
 import { animateShipThrusters, buildSpaceshipMesh } from '../three/shipModel';
 import { spaceAudio } from '../core/audioEngine';
+import { EquipmentShopPanel } from './EquipmentShopPanel';
 
 interface ShipBuilderProps {
   species: string;
@@ -55,12 +68,34 @@ interface ShipBuilderProps {
   shipXp: number;
   shipBuildBonusPoints: number;
   shipConfig: ShipConfig;
+  money: number;
+  stage2DnaReserve: number;
+  resources: ResourceBag;
+  inventory: SpaceInventory;
+  tech: ShipTechLevels;
+  unlockedModules: string[];
   onChangeShipConfig: (next: ShipConfig) => void;
+  onUnlockModule: (
+    category: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory',
+    option: ShipModuleOption,
+  ) => boolean;
+  onBuyConsumable: (id: 'terra_pack' | 'colony_kit') => void;
+  onUpgradeLaser: () => void;
+  onUpgradeBooster: () => void;
+  onOpenDnaConverter: () => void;
   onBackToSpaceport: () => void;
   onLaunchToSpace: () => void;
 }
 
-type BuilderCategory = 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory' | 'paint';
+type BuilderCategory =
+  | 'hull'
+  | 'cockpit'
+  | 'wings'
+  | 'engine'
+  | 'weapon'
+  | 'accessory'
+  | 'paint'
+  | 'equipment';
 
 const PALETTE_SWATCHES = [
   '#E87A30',
@@ -96,7 +131,18 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   shipXp,
   shipBuildBonusPoints,
   shipConfig,
+  money,
+  stage2DnaReserve,
+  resources,
+  inventory,
+  tech,
+  unlockedModules,
   onChangeShipConfig,
+  onUnlockModule,
+  onBuyConsumable,
+  onUpgradeLaser,
+  onUpgradeBooster,
+  onOpenDnaConverter,
   onBackToSpaceport,
   onLaunchToSpace,
 }) => {
@@ -118,7 +164,10 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   const xpToNext = useMemo(() => getShipXpToNextLevel(shipLevel), [shipLevel]);
   const budgetRemaining = buildBudget - computedStats.buildCost;
   const isOverBudget = budgetRemaining < 0;
-  const budgetUsagePct = Math.min(100, Math.round((computedStats.buildCost / Math.max(1, buildBudget)) * 100));
+  const budgetUsagePct = Math.min(
+    100,
+    Math.round((computedStats.buildCost / Math.max(1, buildBudget)) * 100),
+  );
 
   // Инициализация 3D-ангара один раз (корабль строго по центру между левой и правой панелями)
   useEffect(() => {
@@ -148,7 +197,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     controls.maxPolarAngle = Math.PI * 0.49;
     controls.update();
 
-    // Студийное освещение ангара
     scene.add(new THREE.HemisphereLight('#A8DCFA', '#1A2D3D', 1.15));
     const keyLight = new THREE.DirectionalLight('#FFF0D4', 1.9);
     keyLight.position.set(6, 9, 7);
@@ -174,7 +222,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     });
     const cyanLightMat = new THREE.MeshBasicMaterial({ color: '#48BFE3' });
 
-    // Пол ангара + светящийся круглый подиум
     const floor = new THREE.Mesh(new THREE.CylinderGeometry(14, 14, 0.3, 36), deckMat);
     floor.position.y = -0.15;
     scene.add(floor);
@@ -200,7 +247,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     podiumRing.position.y = 0.31;
     scene.add(podiumRing);
 
-    // Арочные рёбра потолка ангара
     for (const zPos of [-4.8, -1.6, 1.6]) {
       const arch = new THREE.Mesh(
         new THREE.TorusGeometry(7.8, 0.32, 10, 32, Math.PI),
@@ -210,7 +256,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       scene.add(arch);
     }
 
-    // Задняя стена с иллюминатором в открытый космос
     const windowFrame = new THREE.Mesh(new THREE.TorusGeometry(4.4, 0.35, 10, 32), steelMat);
     windowFrame.position.set(0, 3.4, -7.2);
     scene.add(windowFrame);
@@ -219,7 +264,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     stars.position.set(0, 3.5, -18);
     scene.add(stars);
 
-    // Две шарнирные роботизированные руки-манипуляторы
     const arms: THREE.Group[] = [];
     for (const side of [-1, 1]) {
       const arm = new THREE.Group();
@@ -247,7 +291,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       arms.push(arm);
     }
 
-    // Держатель корабля
     const shipHolder = new THREE.Group();
     shipHolder.position.set(0, 1.65, 0);
     scene.add(shipHolder);
@@ -291,7 +334,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Пересобираем 3D-корабль на лету при смене детали, размера или цвета
   useEffect(() => {
     const holder = shipHolderRef.current;
     if (!holder) return;
@@ -305,6 +347,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   }, [shipConfig]);
 
   const activeCategoryMeta: {
+    catKey: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory';
     idKey: keyof Pick<
       ShipConfig,
       'hullId' | 'cockpitId' | 'wingsId' | 'engineId' | 'weaponId' | 'accessoryId'
@@ -315,17 +358,18 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   } | null = useMemo(() => {
     switch (category) {
       case 'hull':
-        return { idKey: 'hullId', scaleKey: 'hull', title: 'Корпус', items: SHIP_HULLS };
+        return { catKey: 'hull', idKey: 'hullId', scaleKey: 'hull', title: 'Корпус', items: SHIP_HULLS };
       case 'cockpit':
-        return { idKey: 'cockpitId', scaleKey: 'cockpit', title: 'Кабина', items: SHIP_COCKPITS };
+        return { catKey: 'cockpit', idKey: 'cockpitId', scaleKey: 'cockpit', title: 'Кабина', items: SHIP_COCKPITS };
       case 'wings':
-        return { idKey: 'wingsId', scaleKey: 'wings', title: 'Крылья', items: SHIP_WINGS };
+        return { catKey: 'wings', idKey: 'wingsId', scaleKey: 'wings', title: 'Крылья', items: SHIP_WINGS };
       case 'engine':
-        return { idKey: 'engineId', scaleKey: 'engine', title: 'Двигатели', items: SHIP_ENGINES };
+        return { catKey: 'engine', idKey: 'engineId', scaleKey: 'engine', title: 'Двигатели', items: SHIP_ENGINES };
       case 'weapon':
-        return { idKey: 'weaponId', scaleKey: 'weapon', title: 'Оружие', items: SHIP_WEAPONS };
+        return { catKey: 'weapon', idKey: 'weaponId', scaleKey: 'weapon', title: 'Оружие', items: SHIP_WEAPONS };
       case 'accessory':
         return {
+          catKey: 'accessory',
           idKey: 'accessoryId',
           scaleKey: 'accessory',
           title: 'Обвес',
@@ -385,6 +429,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     { id: 'weapon', label: 'Оружие' },
     { id: 'accessory', label: 'Обвес' },
     { id: 'paint', label: 'Окраска' },
+    { id: 'equipment', label: 'Снаряж.' },
   ];
 
   const statRows = [
@@ -452,17 +497,15 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
         className="w-full h-full cursor-grab active:cursor-grabbing"
       />
 
-      {/* ===================================================================== */}
-      {/* ЛЕВАЯ ПАНЕЛЬ: ДЕТАЛИ КОРАБЛЯ, РАЗНОВИДНОСТИ И РАЗМЕР (как в Spore!) */}
-      {/* ===================================================================== */}
+      {/* ЛЕВАЯ ПАНЕЛЬ: ДЕТАЛИ КОРАБЛЯ, РАЗМЕРЫ, ОКРАСКА И СНАРЯЖЕНИЕ */}
       <aside
         data-testid="builder-parts-panel"
-        className="fixed left-4 top-[78px] bottom-20 z-20 w-[336px] max-w-[44vw] hud-panel rounded-2xl p-3.5 flex flex-col gap-2.5 overflow-hidden"
+        className="fixed left-4 top-[78px] bottom-20 z-20 w-[348px] max-w-[45vw] hud-panel rounded-2xl p-3.5 flex flex-col gap-2.5 overflow-hidden"
       >
         <div className="flex items-center justify-between border-b border-[#48BFE3]/25 pb-2">
           <div>
             <h2 className="font-display font-bold text-base text-[#EAF4FA] leading-tight">
-              Детали корабля
+              {category === 'equipment' ? 'Снаряжение и Модули' : 'Детали корабля'}
             </h2>
             <p className="text-[11px] text-[#8FAEC4]">
               Флагман «{species}» · вращайте 3D-модель
@@ -479,7 +522,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           </button>
         </div>
 
-        {/* Вкладки 7 категорий деталей */}
+        {/* 8 вкладок (4x2) */}
         <div className="grid grid-cols-4 gap-1">
           {tabs.map((tab) => {
             const active = category === tab.id;
@@ -487,13 +530,16 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
               <button
                 key={tab.id}
                 type="button"
+                data-testid={`builder-tab-${tab.id}`}
                 onClick={() => {
                   spaceAudio.playClick();
                   setCategory(tab.id);
                 }}
                 className={`px-1.5 py-1.5 rounded-lg text-[11px] font-display font-semibold transition-colors whitespace-nowrap truncate cursor-pointer ${
                   active
-                    ? 'bg-[#F5C242] text-[#111E28]'
+                    ? tab.id === 'equipment'
+                      ? 'bg-[#E87A30] text-white'
+                      : 'bg-[#F5C242] text-[#111E28]'
                     : 'bg-[#192A38] text-[#B8D0E0] hover:bg-[#22384A]'
                 }`}
               >
@@ -565,18 +611,46 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           </div>
         )}
 
-        {/* Просторный список всех разновидностей деталей */}
+        {/* Список деталей / окраски / магазина снаряжения */}
         <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
-          {activeCategoryMeta ? (
+          {category === 'equipment' ? (
+            <EquipmentShopPanel
+              compact
+              money={money}
+              resources={resources}
+              inventory={inventory}
+              tech={tech}
+              onBuyConsumable={onBuyConsumable}
+              onUpgradeLaser={onUpgradeLaser}
+              onUpgradeBooster={onUpgradeBooster}
+            />
+          ) : activeCategoryMeta ? (
             activeCategoryMeta.items.map((opt) => {
               const selected = shipConfig[activeCategoryMeta.idKey] === opt.id;
               const costAtScale = computeModuleCost(opt, currentScale);
               const tags = getPartHighlightTags(opt);
+              const unlockCost = getShipModuleUnlockCost(activeCategoryMeta.catKey, opt);
+              const unlockKey = makeModuleUnlockKey(activeCategoryMeta.catKey, opt.id);
+              const isUnlocked =
+                !unlockCost || selected || unlockedModules.includes(unlockKey);
+              const canUnlock = unlockCost ? canAffordCost(money, resources, unlockCost) : true;
+
               return (
                 <button
                   key={opt.id}
                   type="button"
                   onClick={() => {
+                    if (!isUnlocked) {
+                      const ok = onUnlockModule(activeCategoryMeta.catKey, opt);
+                      if (ok) {
+                        spaceAudio.playVictory();
+                        onChangeShipConfig({
+                          ...shipConfig,
+                          [activeCategoryMeta.idKey]: opt.id,
+                        });
+                      }
+                      return;
+                    }
                     spaceAudio.playClick();
                     onChangeShipConfig({
                       ...shipConfig,
@@ -586,7 +660,9 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                   className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                     selected
                       ? 'bg-[#213B4F] border-[#F5C242] shadow-md'
-                      : 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/65'
+                      : isUnlocked
+                        ? 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/65'
+                        : 'bg-[#111C27] border-[#E87A30]/35 hover:border-[#F5C242]/75'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
@@ -596,6 +672,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                       >
                         Т{opt.tier}
                       </span>
+                      {!isUnlocked && <Lock className="w-3 h-3 text-[#F5C242] shrink-0" />}
                       <span className="font-display font-semibold text-xs text-[#EAF4FA] truncate">
                         {opt.name}
                       </span>
@@ -609,6 +686,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-[#90ACC0] mt-0.5 leading-snug">{opt.desc}</p>
+
                   {tags.length > 0 && (
                     <div className="flex flex-wrap gap-1 mt-1.5">
                       {tags.map((t) => (
@@ -620,6 +698,51 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                           {t.label}
                         </span>
                       ))}
+                    </div>
+                  )}
+
+                  {/* Цена разблокировки продвинутых деталей (Tier 2 / Tier 3) в Деньгах + ресурсах */}
+                  {!isUnlocked && unlockCost && (
+                    <div className="mt-2 pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex flex-wrap gap-1">
+                        <span
+                          className={`hud-num text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                            money >= unlockCost.money
+                              ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
+                              : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
+                          }`}
+                        >
+                          {unlockCost.money} Д.
+                        </span>
+                        {RESOURCE_TYPES.map((rk) => {
+                          const req = unlockCost.resources[rk] || 0;
+                          if (req <= 0) return null;
+                          const rMeta = RESOURCE_META[rk];
+                          const enough = (resources[rk] || 0) >= req;
+                          return (
+                            <span
+                              key={rk}
+                              className="hud-num text-[10px] font-semibold px-1.5 py-0.5 rounded border"
+                              style={{
+                                backgroundColor: enough
+                                  ? rMeta.bgColor
+                                  : 'rgba(120, 32, 32, 0.35)',
+                                borderColor: enough ? `${rMeta.color}88` : '#F05D5E',
+                                color: enough ? rMeta.color : '#FF9496',
+                              }}
+                            >
+                              {rMeta.shortName} {req}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <span
+                        className={`text-[10px] font-display font-bold ${
+                          canUnlock ? 'text-[#54B878]' : 'text-[#FF8D8E]'
+                        }`}
+                      >
+                        {canUnlock ? 'Открыть' : 'Нужны ресурсы'}
+                      </span>
                     </div>
                   )}
                 </button>
@@ -675,14 +798,11 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
         </div>
       </aside>
 
-      {/* ===================================================================== */}
-      {/* ПРАВАЯ ПАНЕЛЬ: УРОВЕНЬ КОРАБЛЯ, ОЧКИ СБОРКИ И ХАРАКТЕРИСТИКИ */}
-      {/* ===================================================================== */}
+      {/* ПРАВАЯ ПАНЕЛЬ: УРОВЕНЬ КОРАБЛЯ, ОЧКИ СБОРКИ, ХАРАКТЕРИСТИКИ И ОБМЕН ДНК */}
       <aside
         data-testid="builder-stats-panel"
         className="fixed right-4 top-[78px] bottom-20 z-20 w-[298px] max-w-[42vw] hud-panel rounded-2xl p-3.5 flex flex-col gap-3 overflow-y-auto"
       >
-        {/* Прогресс уровня корабля (отдельно от уровня героя Игры 2!) */}
         <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/35 p-3 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="font-display font-bold text-sm text-[#EAF4FA] flex items-center gap-1.5">
@@ -699,12 +819,22 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
               style={{ width: `${Math.min(100, Math.round((shipXp / Math.max(1, xpToNext)) * 100))}%` }}
             />
           </div>
-          <div className="text-[10px] text-[#83A4BA] leading-snug">
-            Квесты, сканирование и терраформинг повышают уровень корабля (+125 очк./ур.)
+          <div className="flex items-center justify-between text-[10px] text-[#83A4BA]">
+            <span>Лазер МК-{tech.laserLevel} · Форсаж МК-{tech.boosterLevel}</span>
+            <button
+              type="button"
+              onClick={() => {
+                spaceAudio.playClick();
+                onOpenDnaConverter();
+              }}
+              className="flex items-center gap-1 text-[#54B878] hover:text-[#89F0B0] font-semibold cursor-pointer"
+            >
+              <Dna className="w-3 h-3" />
+              <span>Обмен ДНК ({stage2DnaReserve})</span>
+            </button>
           </div>
         </div>
 
-        {/* Бюджет Очков Сборки (400 на Ур.1) */}
         <div
           className={`rounded-xl p-3 border space-y-2 ${
             isOverBudget
@@ -757,7 +887,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           </div>
         </div>
 
-        {/* Характеристики корабля (% от максимума!) */}
         <div className="space-y-2 flex-1">
           <div className="flex items-center justify-between">
             <span className="font-display font-bold text-xs uppercase tracking-wide text-[#8ECAE6]">
@@ -788,7 +917,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                     className="h-full rounded-full transition-all duration-200"
                     style={{ width: `${row.pct}%`, backgroundColor: row.color }}
                   />
-                  {/* Ориентиры 30% и 50% для наглядности специализации */}
                   <div
                     className="absolute top-0 bottom-0 w-px bg-white/20"
                     style={{ left: '30%' }}
@@ -805,7 +933,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           })}
         </div>
 
-        {/* Информация о сохранении из Игры 2 */}
         <div className="border-t border-[#48BFE3]/25 pt-2 text-[10px] text-[#83A2B8] space-y-0.5 leading-snug">
           <div className="text-[#C4DCEB] font-semibold">
             Капитан Ур.{heroLevel} (из Этапа 2) · Десант до {captainBonuses.maxSquadSize}
@@ -813,9 +940,6 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           <div>
             Пассивные бонусы: +{captainBonuses.warpRangeBonus} пк варп · +{captainBonuses.armorBonus}{' '}
             броня · ×{captainBonuses.terraformingSpeedMult} терраформ.
-          </div>
-          <div className="text-[#7292A8]">
-            Совет: уменьшайте второстепенные детали до 0.7×, чтобы вложить бюджет в одну мощную систему!
           </div>
         </div>
       </aside>

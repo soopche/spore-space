@@ -4,10 +4,13 @@ import {
   PlanetBiome,
   PlanetData,
   PlanetPOI,
+  PlanetSizeClass,
   PlanetSurfaceEntity,
   StarSystemData,
   computePlanetTScore,
 } from './spaceContract';
+import { getColonyStorageCap, getPlanetResourceType } from './spaceEconomy';
+import { FACTION_CATALOG, SpaceFactionId } from './spaceFactions';
 
 export interface BiomeMeta {
   id: PlanetBiome;
@@ -157,6 +160,15 @@ export const OWNER_META: Record<
   wild: { label: 'Дикий сектор', color: '#A5B8C8', badgeBg: 'rgba(165,184,200,0.18)' },
 };
 
+export const PLANET_SIZE_META: Record<
+  PlanetSizeClass,
+  { label: string; shortLabel: string; badgeColor: string }
+> = {
+  small: { label: 'Малая / Луна', shortLabel: 'Луна', badgeColor: '#94A3B8' },
+  medium: { label: 'Средняя планета', shortLabel: 'Средняя', badgeColor: '#48BFE3' },
+  giant: { label: 'Гигантская планета', shortLabel: 'Гигант', badgeColor: '#F5C242' },
+};
+
 const SYSTEM_NAMES = [
   'Гелиос-Прайм',
   'Альтаир Вега',
@@ -178,6 +190,10 @@ const SYSTEM_NAMES = [
   'Канопус',
   'Мира-Космос',
   'Арктур',
+  'Атлас-Омега',
+  'Валкирия-V',
+  'Солярис-IV',
+  'Кронос-Центр',
 ];
 
 const PLANET_PREFIXES = [
@@ -212,18 +228,38 @@ const RELIC_NAMES = [
   'Осколок Звезды',
 ];
 
-const NEUTRAL_FACTIONS = [
-  'Торговцы Лиры',
-  'Хранители Сферы',
-  'Учёные Ориона',
-  'Гильдия Навигаторов',
-];
-
-const HOSTILE_FACTIONS = [
-  'Корсары Гроксов',
-  'Железный Рой',
-  'Клан Багрового Солнца',
-  'Пираты Пустоты',
+/**
+ * Распределение 24 систем между 6 расами и дикими секторами:
+ * - Сист. 0: Родная система игрока
+ * - Империя Крон: 4 системы (самая сильная)
+ * - Торговцы Вела, Синдикат Зарк, Хранители Сильвы, Механоиды Омикрон, Кочевники Ксар: по 2 системы
+ * - Дикие необитаемые системы: 9 систем
+ */
+const SYSTEM_FACTION_ASSIGNMENTS: (SpaceFactionId | null)[] = [
+  null, // 0: Игрок
+  'vela', // 1: Ближайшие дружелюбные торговцы
+  'zark', // 2: Ближайший враждебный синдикат для орбитальных боёв!
+  null, // 3: Дикий сектор рядом с домом для колонизации
+  'silva', // 4
+  'kron', // 5: Форпост Империи Крон
+  null, // 6
+  'omicron', // 7
+  'ksar', // 8
+  'kron', // 9
+  null, // 10
+  'vela', // 11
+  null, // 12
+  'zark', // 13
+  'silva', // 14
+  null, // 15
+  'kron', // 16
+  'omicron', // 17
+  null, // 18
+  'ksar', // 19
+  null, // 20
+  'kron', // 21: Столица Крон
+  null, // 22
+  null, // 23
 ];
 
 const STAR_COLORS = ['#FFE28A', '#7CE2FF', '#FF9F5A', '#F5C242', '#B5D6FF', '#FF785A'];
@@ -250,13 +286,17 @@ function generateSurfaceEntities(
   planetId: string,
   biome: PlanetBiome,
   owner: FactionOwner,
+  sizeClass: PlanetSizeClass,
+  factionId: SpaceFactionId | null,
   rng: () => number,
 ): PlanetSurfaceEntity[] {
   const meta = BIOME_META[biome];
   const entities: PlanetSurfaceEntity[] = [];
 
-  // Флора (3 объекта)
-  for (let i = 0; i < 3; i++) {
+  const floraCount = sizeClass === 'giant' ? 5 : sizeClass === 'small' ? 2 : 3;
+  const creatureCount = sizeClass === 'giant' ? 5 : sizeClass === 'small' ? 2 : 3;
+
+  for (let i = 0; i < floraCount; i++) {
     entities.push({
       id: `${planetId}-flora-${i}`,
       kind: 'flora',
@@ -270,47 +310,65 @@ function generateSurfaceEntities(
     });
   }
 
-  // Существа (3 объекта)
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < creatureCount; i++) {
     entities.push({
       id: `${planetId}-creature-${i}`,
       kind: 'creature',
       name: meta.creatureNames[i % meta.creatureNames.length],
       lat: (rng() - 0.5) * 1.9,
       lon: (rng() - 0.5) * Math.PI * 2,
-      color: i === 0 ? '#E87A30' : i === 1 ? '#F5C242' : '#48BFE3',
+      color: i % 3 === 0 ? '#E87A30' : i % 3 === 1 ? '#F5C242' : '#48BFE3',
       collected: false,
       hp: 40,
       maxHp: 40,
     });
   }
 
-  // Реликвия (1–2 объекта)
-  entities.push({
-    id: `${planetId}-relic-0`,
-    kind: 'relic',
-    name: RELIC_NAMES[Math.floor(rng() * RELIC_NAMES.length)],
-    lat: (rng() - 0.5) * 1.6,
-    lon: (rng() - 0.5) * Math.PI * 2,
-    color: '#F5C242',
-    collected: false,
-    hp: 50,
-    maxHp: 50,
-  });
+  const relicCount = sizeClass === 'giant' ? 2 : 1;
+  for (let i = 0; i < relicCount; i++) {
+    entities.push({
+      id: `${planetId}-relic-${i}`,
+      kind: 'relic',
+      name: RELIC_NAMES[Math.floor(rng() * RELIC_NAMES.length)],
+      lat: (rng() - 0.5) * 1.6,
+      lon: (rng() - 0.5) * Math.PI * 2,
+      color: '#F5C242',
+      collected: false,
+      hp: 50,
+      maxHp: 50,
+    });
+  }
 
-  // Турели на враждебных или диких планетах
-  const turretCount = owner === 'hostile' ? 4 : owner === 'wild' ? 2 : 0;
+  // ПВО-турели зависят от класса размера планеты и заселённости расой
+  const isPopulatedRace = Boolean(factionId) && owner !== 'player' && owner !== 'wild';
+  const turretCount = isPopulatedRace
+    ? sizeClass === 'giant'
+      ? 6
+      : sizeClass === 'small'
+        ? 1
+        : 3
+    : owner === 'wild'
+      ? sizeClass === 'giant'
+        ? 3
+        : sizeClass === 'small'
+          ? 0
+          : 1
+      : 0;
+
+  const factionColor = factionId ? FACTION_CATALOG[factionId].color : '#E87A30';
+  const turretHp = sizeClass === 'giant' ? 145 : sizeClass === 'small' ? 85 : 110;
+
   for (let i = 0; i < turretCount; i++) {
     entities.push({
       id: `${planetId}-turret-${i}`,
       kind: 'turret',
-      name: owner === 'hostile' ? 'Плазменная турель' : 'Древний страж',
-      lat: (rng() - 0.5) * 1.7,
+      name: isPopulatedRace ? 'ПВО-турель расы' : 'Древняя ПВО-башня',
+      lat: (rng() - 0.5) * 1.65,
       lon: (rng() - 0.5) * Math.PI * 2,
-      color: '#E87A30',
+      color: factionColor,
       collected: false,
-      hp: 100,
-      maxHp: 100,
+      hp: turretHp,
+      maxHp: turretHp,
     });
   }
 
@@ -321,6 +379,8 @@ function generatePOIs(
   planetId: string,
   questType: AdventureQuestType,
   owner: FactionOwner,
+  sizeClass: PlanetSizeClass,
+  factionId: SpaceFactionId | null,
   isHomeworld: boolean,
   rng: () => number,
 ): PlanetPOI[] {
@@ -349,17 +409,35 @@ function generatePOIs(
       hp: 300,
       maxHp: 300,
     });
-  } else if (owner === 'hostile') {
-    pois.push({
-      id: `${planetId}-poi-base`,
-      kind: 'enemy_base',
-      name: 'Вражеский аванпост',
-      lat: -0.35,
-      lon: 1.8,
-      cleared: false,
-      hp: 180,
-      maxHp: 180,
-    });
+    return pois;
+  }
+
+  // Количество поселений / баз на заселённых планетах по классу размера:
+  // Малая: 0..1 база, Средняя: 2..3 поселения, Гигант: 5..8 поселений!
+  const isPopulatedRace = Boolean(factionId) && owner !== 'wild';
+  if (isPopulatedRace) {
+    const raceName = factionId ? FACTION_CATALOG[factionId].shortName : 'Чужих';
+    const baseCount =
+      sizeClass === 'small'
+        ? 1
+        : sizeClass === 'giant'
+          ? 5 + Math.floor(rng() * 4) // 5..8
+          : 2 + Math.floor(rng() * 2); // 2..3
+    const baseHp = sizeClass === 'giant' ? 240 : sizeClass === 'small' ? 140 : 185;
+
+    for (let b = 0; b < baseCount; b++) {
+      const angleStep = (b / Math.max(1, baseCount)) * Math.PI * 2;
+      pois.push({
+        id: `${planetId}-poi-base-${b}`,
+        kind: 'enemy_base',
+        name: b === 0 ? `Цитадель ${raceName}` : `Аванпост ${raceName} #${b + 1}`,
+        lat: Math.sin(angleStep * 1.5) * 0.72 + (rng() - 0.5) * 0.25,
+        lon: angleStep - Math.PI,
+        cleared: false,
+        hp: baseHp,
+        maxHp: baseHp,
+      });
+    }
   } else {
     pois.push({
       id: `${planetId}-poi-boss`,
@@ -376,48 +454,79 @@ function generatePOIs(
   return pois;
 }
 
+function pickPlanetSizeClass(
+  isHomeworld: boolean,
+  planetIdx: number,
+  planetCount: number,
+  rng: () => number,
+): { sizeClass: PlanetSizeClass; flightRadius: number; mapRadius: number } {
+  if (isHomeworld) {
+    return { sizeClass: 'medium', flightRadius: 40, mapRadius: 1.55 };
+  }
+  // Гарантируем разнообразие размеров внутри систем: встречаются Малые луны, Средние и Гиганты
+  const roll = rng();
+  if (planetIdx === planetCount - 1 && roll > 0.35) {
+    const giantR = 75 + Math.floor(rng() * 11); // 75..85
+    return { sizeClass: 'giant', flightRadius: giantR, mapRadius: Number((2.05 + rng() * 0.38).toFixed(2)) };
+  }
+  if (roll < 0.34) {
+    return { sizeClass: 'small', flightRadius: 20, mapRadius: Number((0.92 + rng() * 0.22).toFixed(2)) };
+  }
+  if (roll > 0.72) {
+    const giantR = 75 + Math.floor(rng() * 11); // 75..85
+    return { sizeClass: 'giant', flightRadius: giantR, mapRadius: Number((2.05 + rng() * 0.38).toFixed(2)) };
+  }
+  return { sizeClass: 'medium', flightRadius: 40, mapRadius: Number((1.35 + rng() * 0.3).toFixed(2)) };
+}
+
 export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSystemData[] {
   const rng = mulberry32(masterSeed);
   const systems: StarSystemData[] = [];
+  const totalSystems = SYSTEM_NAMES.length; // 24 системы
 
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < totalSystems; i++) {
     const isHome = i === 0;
     const sysSeed = Math.floor(rng() * 1_000_000) + i * 7919;
     const sysRng = mulberry32(sysSeed);
 
-    // Спиральная 3D-галактика (3 рукава)
+    // Спиральная 3D-галактика (3 рукава, 24 системы)
     let x = 0;
     let y = 0;
     let z = 0;
     if (!isHome) {
       const arm = i % 3;
-      const dist = 10 + i * 2.25 + (sysRng() - 0.5) * 4.5;
-      const angle = (arm * Math.PI * 2) / 3 + dist * 0.14 + (sysRng() - 0.5) * 0.45;
+      const dist = 10 + i * 2.15 + (sysRng() - 0.5) * 4.2;
+      const angle = (arm * Math.PI * 2) / 3 + dist * 0.135 + (sysRng() - 0.5) * 0.42;
       x = Math.cos(angle) * dist;
       z = Math.sin(angle) * dist;
       y = (sysRng() - 0.5) * 9.5;
     }
 
+    const assignedFaction = isHome ? null : SYSTEM_FACTION_ASSIGNMENTS[i] ?? null;
     let owner: FactionOwner = 'wild';
-    let factionName = 'Неизведанный сектор';
+    let factionName = 'Дикий сектор';
+    let factionColor: string | undefined = '#A5B8C8';
+
     if (isHome) {
       owner = 'player';
       factionName = `Империя ${speciesName}`;
-    } else {
-      const roll = sysRng();
-      if (roll < 0.34) {
-        owner = 'wild';
-        factionName = 'Дикий сектор';
-      } else if (roll < 0.68) {
-        owner = 'neutral';
-        factionName = NEUTRAL_FACTIONS[i % NEUTRAL_FACTIONS.length];
-      } else {
-        owner = 'hostile';
-        factionName = HOSTILE_FACTIONS[i % HOSTILE_FACTIONS.length];
-      }
+      factionColor = '#54B878';
+    } else if (assignedFaction) {
+      const def = FACTION_CATALOG[assignedFaction];
+      owner = def.defaultRelation === 'war' ? 'hostile' : 'neutral';
+      factionName = def.name;
+      factionColor = def.color;
     }
 
-    const planetCount = isHome ? 3 : 2 + Math.floor(sysRng() * 3); // 2..4 планеты
+    // 2..5 планет в каждой системе
+    const planetCount = isHome ? 4 : 2 + Math.floor(sysRng() * 4);
+    // Правило заселённости: строго 0..2 обитаемых планеты в системе!
+    const populatedTarget = isHome
+      ? 1
+      : assignedFaction
+        ? Math.min(2, planetCount, assignedFaction === 'kron' || i % 2 === 0 ? 2 : 1)
+        : 0;
+
     const planets: PlanetData[] = [];
 
     for (let p = 0; p < planetCount; p++) {
@@ -429,9 +538,24 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         ? 'lush'
         : BIOMES[(i * 2 + p + Math.floor(pRng() * 3)) % BIOMES.length];
       const meta = BIOME_META[biome];
+
+      const { sizeClass, flightRadius, mapRadius } = isHome && p === 1
+        ? { sizeClass: 'small' as const, flightRadius: 20, mapRadius: 1.0 }
+        : isHome && p === 3
+          ? { sizeClass: 'giant' as const, flightRadius: 80, mapRadius: 2.25 }
+          : pickPlanetSizeClass(isHomeworld, p, planetCount, pRng);
+
+      const isPopulatedByRace = !isHome && Boolean(assignedFaction) && p < populatedTarget;
+      const planetOwner: FactionOwner = isHomeworld
+        ? 'player'
+        : isPopulatedByRace
+          ? owner
+          : 'wild';
+      const planetFactionId: SpaceFactionId | null = isPopulatedByRace ? assignedFaction : null;
+
       const questType: AdventureQuestType = isHomeworld
         ? 'safari_capture'
-        : owner === 'hostile' && p === 0
+        : isPopulatedByRace
           ? 'base_assault'
           : QUESTS[(i + p * 2) % QUESTS.length];
 
@@ -451,16 +575,28 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         ? 'Акватерра (Родная)'
         : `${PLANET_PREFIXES[(i * 3 + p) % PLANET_PREFIXES.length]}${PLANET_SUFFIXES[(i + p * 3) % PLANET_SUFFIXES.length]}-${p + 1}`;
 
-      const planetOwner: FactionOwner = isHomeworld
-        ? 'player'
-        : owner === 'hostile' && p === 0
-          ? 'hostile'
-          : owner === 'neutral' && p === 0
-            ? 'neutral'
-            : 'wild';
-
       const planetId = `sys-${i}-pl-${p}`;
-      const difficulty = isHomeworld ? 1 : Math.min(5, Math.max(1, 1 + Math.floor(i / 4) + (p === 0 ? 0 : 1)));
+      const difficulty = isHomeworld
+        ? 1
+        : Math.min(
+            5,
+            Math.max(1, 1 + Math.floor(i / 5) + (assignedFaction === 'kron' ? 1 : 0) + (sizeClass === 'giant' ? 1 : 0)),
+          );
+
+      const resourceType = isHomeworld ? 'green' : getPlanetResourceType(biome, sizeClass, pSeed);
+      const storageCap = getColonyStorageCap(sizeClass);
+
+      const pois = generatePOIs(
+        planetId,
+        questType,
+        planetOwner,
+        sizeClass,
+        planetFactionId,
+        isHomeworld,
+        pRng,
+      );
+
+      const enemyBasesCount = pois.filter((poi) => poi.kind === 'enemy_base').length;
 
       planets.push({
         id: planetId,
@@ -468,15 +604,21 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         name: planetName,
         seed: pSeed,
         biome,
+        sizeClass,
+        flightRadius,
+        resourceType,
+        storedResources: isHomeworld ? 5 : 0,
+        storageCap,
+        factionId: planetFactionId,
         gravity: Number((0.55 + pRng() * 0.8).toFixed(2)),
         skyColor: meta.skyColor,
         questType,
         difficulty,
-        orbitRadius: 6.5 + p * 4.4,
+        orbitRadius: 6.2 + p * 4.3,
         orbitSpeed: 0.16 / (1 + p * 0.45),
         orbitAngle: pRng() * Math.PI * 2,
-        radius: isHomeworld ? 1.55 : Number((1.05 + pRng() * 0.65).toFixed(2)),
-        hasRings: !isHomeworld && p >= 1 && pRng() > 0.58,
+        radius: mapRadius,
+        hasRings: !isHomeworld && (sizeClass === 'giant' || (p >= 1 && pRng() > 0.64)),
         ringColor: pRng() > 0.5 ? '#E8B878' : '#7CE2FF',
         owner: planetOwner,
         temperature: Number(temperature.toFixed(2)),
@@ -484,12 +626,19 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         tScore,
         floraSlots,
         creatureSlots,
-        colonyCount: isHomeworld ? 1 : planetOwner === 'neutral' || planetOwner === 'hostile' ? 1 : 0,
+        colonyCount: isHomeworld ? 1 : isPopulatedByRace ? Math.max(1, enemyBasesCount) : 0,
         scanned: isHomeworld,
         conquered: isHomeworld,
         isHomeworld,
-        pois: generatePOIs(planetId, questType, planetOwner, isHomeworld, pRng),
-        surfaceEntities: generateSurfaceEntities(planetId, biome, planetOwner, pRng),
+        pois,
+        surfaceEntities: generateSurfaceEntities(
+          planetId,
+          biome,
+          planetOwner,
+          sizeClass,
+          planetFactionId,
+          pRng,
+        ),
       });
     }
 
@@ -503,7 +652,9 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
       starColor: isHome ? '#FFE484' : STAR_COLORS[i % STAR_COLORS.length],
       starSize: isHome ? 1.85 : Number((1.2 + sysRng() * 0.7).toFixed(2)),
       owner,
+      factionId: assignedFaction,
       factionName,
+      factionColor,
       planets,
     });
   }
