@@ -20,6 +20,7 @@ import {
   createStarterResources,
   createStarterTech,
   getColonyStorageCap,
+  getFuelTankCapacity,
   getPlanetResourceType,
   normalizeInventory,
   normalizeResources,
@@ -169,13 +170,14 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
       const { sizeClass, flightRadius } = inferSizeClassFromLegacyPlanet(pl);
       const resourceType =
         pl.resourceType || getPlanetResourceType(pl.biome || 'lush', sizeClass, pl.seed || 1);
+      const colonyLevel = Math.max(1, Math.min(4, Math.floor(pl.colonyLevel ?? 1)));
       const storageCap =
         typeof pl.storageCap === 'number' && pl.storageCap > 0
           ? pl.storageCap
-          : getColonyStorageCap(sizeClass);
+          : getColonyStorageCap(sizeClass, colonyLevel);
       const storedResources =
         typeof pl.storedResources === 'number' && pl.storedResources >= 0
-          ? Math.min(storageCap, pl.storedResources)
+          ? Math.min(storageCap, Math.floor(pl.storedResources))
           : pl.owner === 'player'
             ? 3
             : 0;
@@ -194,6 +196,9 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
         resourceType,
         storageCap,
         storedResources,
+        colonyLevel,
+        lastCollectAt: typeof pl.lastCollectAt === 'number' ? pl.lastCollectAt : Date.now(),
+        miningProgressSec: Math.max(0, Number(pl.miningProgressSec ?? 0)),
         factionId: plFactionId,
       };
     });
@@ -210,9 +215,16 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
   });
 
   const syncedGalaxy = syncGalaxyOwnersWithRelations(migratedGalaxyRaw, factionRelations);
+  const tech = normalizeTech(parsed.tech);
+  const maxFuel = getFuelTankCapacity(tech.fuelTankLevel);
+  const rawMode = parsed.lastMode as string | undefined;
+  const safeMode =
+    rawMode === 'galaxy' || rawMode === 'ship_builder' || rawMode === 'planet_flight'
+      ? rawMode
+      : 'planet_flight';
 
   return {
-    version: 3,
+    version: 4,
     species: parsed.species || 'Звёздный Пионер',
     diet: parsed.diet || 'omnivore',
     appearance,
@@ -228,12 +240,12 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
     credits: money,
     resources: normalizeResources(parsed.resources),
     inventory: normalizeInventory(parsed.inventory),
-    tech: normalizeTech(parsed.tech),
+    tech,
     unlockedModules: Array.isArray(parsed.unlockedModules) ? parsed.unlockedModules : [],
     factionRelations,
     lastProductionTickAt:
       typeof parsed.lastProductionTickAt === 'number' ? parsed.lastProductionTickAt : Date.now(),
-    spaceportStage: parsed.spaceportStage ?? 0,
+    spaceportStage: 3,
     squad: Array.isArray(parsed.squad) ? parsed.squad : [],
     heroPartsSnapshot: parsed.heroPartsSnapshot,
     room: parsed.room ?? null,
@@ -243,7 +255,7 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
     shipConfig,
     shipHullHp: Math.max(1, Math.min(shipStats.shield, parsed.shipHullHp ?? shipStats.shield)),
     shipShield: Math.max(0, Math.min(shipStats.shield, parsed.shipShield ?? shipStats.shield)),
-    shipEnergy: Math.max(0, Math.min(shipStats.maxEnergy, parsed.shipEnergy ?? shipStats.maxEnergy)),
+    shipEnergy: Math.max(0, Math.min(maxFuel, parsed.shipEnergy ?? maxFuel)),
     cargo: Array.isArray(parsed.cargo) ? parsed.cargo : [],
     relics: Array.isArray(parsed.relics) ? parsed.relics : [],
     galaxy: syncedGalaxy,
@@ -252,7 +264,7 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
     processedMissionIds: Array.isArray(parsed.processedMissionIds)
       ? parsed.processedMissionIds
       : [],
-    lastMode: parsed.lastMode || 'spaceport',
+    lastMode: safeMode,
   };
 }
 
@@ -306,8 +318,11 @@ export function createDefaultTestSave(): SpaceSaveState {
   const shipConfig = createShipConfigFromAppearance(appearance);
   const shipStats = computeShipStats(shipConfig, stats);
 
+  const starterTech = createStarterTech();
+  const maxFuel = getFuelTankCapacity(starterTech.fuelTankLevel);
+
   return {
-    version: 3,
+    version: 4,
     species,
     diet: 'omnivore',
     appearance,
@@ -323,11 +338,11 @@ export function createDefaultTestSave(): SpaceSaveState {
     credits: INITIAL_SPACE_MONEY,
     resources: createStarterResources(),
     inventory: createStarterInventory(),
-    tech: createStarterTech(),
+    tech: starterTech,
     unlockedModules: [],
     factionRelations: createDefaultFactionRelations(),
     lastProductionTickAt: Date.now(),
-    spaceportStage: 0,
+    spaceportStage: 3,
     squad: [
       {
         id: 'cmd-1',
@@ -387,7 +402,7 @@ export function createDefaultTestSave(): SpaceSaveState {
     shipConfig,
     shipHullHp: shipStats.shield,
     shipShield: shipStats.shield,
-    shipEnergy: shipStats.maxEnergy,
+    shipEnergy: maxFuel,
     cargo: [
       {
         id: 'cargo-flora-home',
@@ -411,7 +426,7 @@ export function createDefaultTestSave(): SpaceSaveState {
     currentSystemId: galaxy[0].id,
     currentPlanetId: galaxy[0].planets[0].id,
     processedMissionIds: [],
-    lastMode: 'spaceport',
+    lastMode: 'planet_flight',
   };
 }
 

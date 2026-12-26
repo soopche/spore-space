@@ -311,27 +311,33 @@ function generateSurfaceEntities(
   }
 
   for (let i = 0; i < creatureCount; i++) {
+    // Первые 2 существа бродят неподалёку от зоны входа на орбиту (вокруг базы-города), остальные по всей планете
+    const lat = i === 0 ? 0.31 : i === 1 ? 0.2 : (rng() - 0.5) * 1.9;
+    const lon = i === 0 ? 0.28 : i === 1 ? 0.5 : (rng() - 0.5) * Math.PI * 2;
     entities.push({
       id: `${planetId}-creature-${i}`,
       kind: 'creature',
       name: meta.creatureNames[i % meta.creatureNames.length],
-      lat: (rng() - 0.5) * 1.9,
-      lon: (rng() - 0.5) * Math.PI * 2,
-      color: i % 3 === 0 ? '#E87A30' : i % 3 === 1 ? '#F5C242' : '#48BFE3',
+      lat,
+      lon,
+      color: i % 3 === 0 ? '#54B878' : i % 3 === 1 ? '#F5C242' : '#A855F7',
       collected: false,
       hp: 40,
       maxHp: 40,
     });
   }
 
-  const relicCount = sizeClass === 'giant' ? 2 : 1;
+  const relicCount = sizeClass === 'giant' ? 3 : 2;
   for (let i = 0; i < relicCount; i++) {
+    // Первый сундук-реликвия с золотым лучом виден уже на стартовом полушарии!
+    const lat = i === 0 ? 0.34 : (rng() - 0.5) * 1.6;
+    const lon = i === 0 ? 0.48 : (rng() - 0.5) * Math.PI * 2;
     entities.push({
       id: `${planetId}-relic-${i}`,
       kind: 'relic',
       name: RELIC_NAMES[Math.floor(rng() * RELIC_NAMES.length)],
-      lat: (rng() - 0.5) * 1.6,
-      lon: (rng() - 0.5) * Math.PI * 2,
+      lat,
+      lon,
       color: '#F5C242',
       collected: false,
       hp: 50,
@@ -339,32 +345,47 @@ function generateSurfaceEntities(
     });
   }
 
-  // ПВО-турели зависят от класса размера планеты и заселённости расой
+  // ПВО-турели: 4..6 высоких башен плотным кольцом вокруг Главной Цитадели (lat: 0.32, lon: 0.38)
   const isPopulatedRace = Boolean(factionId) && owner !== 'player' && owner !== 'wild';
   const turretCount = isPopulatedRace
     ? sizeClass === 'giant'
       ? 6
       : sizeClass === 'small'
-        ? 1
-        : 3
+        ? 4
+        : 5
     : owner === 'wild'
       ? sizeClass === 'giant'
-        ? 3
+        ? 2
         : sizeClass === 'small'
           ? 0
           : 1
       : 0;
 
   const factionColor = factionId ? FACTION_CATALOG[factionId].color : '#E87A30';
-  const turretHp = sizeClass === 'giant' ? 145 : sizeClass === 'small' ? 85 : 110;
+  const turretHp = sizeClass === 'giant' ? 145 : sizeClass === 'small' ? 90 : 115;
+
+  // Кольцевой периметр ПВО вокруг Главной Базы-Города (lat: 0.32, lon: 0.38)
+  const citadelLat = 0.32;
+  const citadelLon = 0.38;
+  const ringSpan = sizeClass === 'small' ? 0.24 : sizeClass === 'giant' ? 0.085 : 0.145;
 
   for (let i = 0; i < turretCount; i++) {
+    let lat: number;
+    let lon: number;
+    if (isPopulatedRace) {
+      const ang = (i / turretCount) * Math.PI * 2 + 0.35;
+      lat = citadelLat + Math.sin(ang) * ringSpan;
+      lon = citadelLon + (Math.cos(ang) * ringSpan) / Math.max(0.5, Math.cos(citadelLat));
+    } else {
+      lat = i === 0 ? 0.36 : (rng() - 0.5) * 1.65;
+      lon = i === 0 ? 0.24 : (rng() - 0.5) * Math.PI * 2;
+    }
     entities.push({
       id: `${planetId}-turret-${i}`,
       kind: 'turret',
-      name: isPopulatedRace ? 'ПВО-турель расы' : 'Древняя ПВО-башня',
-      lat: (rng() - 0.5) * 1.65,
-      lon: (rng() - 0.5) * Math.PI * 2,
+      name: isPopulatedRace ? `ПВО-башня цитадели #${i + 1}` : 'Древняя ПВО-башня',
+      lat,
+      lon,
       color: factionColor,
       collected: false,
       hp: turretHp,
@@ -431,8 +452,8 @@ function generatePOIs(
         id: `${planetId}-poi-base-${b}`,
         kind: 'enemy_base',
         name: b === 0 ? `Цитадель ${raceName}` : `Аванпост ${raceName} #${b + 1}`,
-        lat: Math.sin(angleStep * 1.5) * 0.72 + (rng() - 0.5) * 0.25,
-        lon: angleStep - Math.PI,
+        lat: b === 0 ? 0.32 : Math.sin(angleStep * 1.5) * 0.72 + (rng() - 0.5) * 0.25,
+        lon: b === 0 ? 0.38 : angleStep - Math.PI,
         cleared: false,
         hp: baseHp,
         maxHp: baseHp,
@@ -627,6 +648,9 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         floraSlots,
         creatureSlots,
         colonyCount: isHomeworld ? 1 : isPopulatedByRace ? Math.max(1, enemyBasesCount) : 0,
+        colonyLevel: 1,
+        lastCollectAt: Date.now(),
+        miningProgressSec: 0,
         scanned: isHomeworld,
         conquered: isHomeworld,
         isHomeworld,
@@ -670,5 +694,5 @@ export function calculateSystemDistance(a: StarSystemData, b: StarSystemData): n
 }
 
 export function calculateWarpEnergyCost(distance: number): number {
-  return Math.max(8, Math.round(distance * 2.1));
+  return Math.round(35 + Math.max(0, distance) * 2.2);
 }

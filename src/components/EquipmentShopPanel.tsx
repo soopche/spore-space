@@ -1,15 +1,30 @@
 import React from 'react';
-import { Flame, Crosshair, Building2, Zap, CheckCircle2, ShoppingBag } from 'lucide-react';
 import {
+  Flame,
+  Crosshair,
+  Building2,
+  CheckCircle2,
+  ShoppingBag,
+  Fuel,
+  Rocket,
+  Thermometer,
+  Wind,
+} from 'lucide-react';
+import {
+  ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
   EconomyCost,
+  FUEL_TANK_LEVELS,
   LASER_LEVELS,
+  MISSILE_LEVELS,
   RESOURCE_META,
   RESOURCE_TYPES,
   ResourceBag,
   SHOP_CONSUMABLES,
   ShipTechLevels,
+  ShopConsumableId,
   SpaceInventory,
+  THERMO_GUN_LEVELS,
   canAffordCost,
 } from '../core/spaceEconomy';
 import { spaceAudio } from '../core/audioEngine';
@@ -19,9 +34,13 @@ interface EquipmentShopPanelProps {
   resources: ResourceBag;
   inventory: SpaceInventory;
   tech: ShipTechLevels;
-  onBuyConsumable: (id: 'terra_pack' | 'colony_kit') => void;
+  onBuyConsumable: (id: ShopConsumableId) => void;
   onUpgradeLaser: () => void;
   onUpgradeBooster: () => void;
+  onUpgradeFuelTank: () => void;
+  onUpgradeMissile: () => void;
+  onUpgradeThermoGun: () => void;
+  onUpgradeAtmoGun: () => void;
   compact?: boolean;
 }
 
@@ -76,8 +95,34 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
   onBuyConsumable,
   onUpgradeLaser,
   onUpgradeBooster,
+  onUpgradeFuelTank,
+  onUpgradeMissile,
+  onUpgradeThermoGun,
+  onUpgradeAtmoGun,
   compact = false,
 }) => {
+  const curFuel = FUEL_TANK_LEVELS[tech.fuelTankLevel] ?? FUEL_TANK_LEVELS[1];
+  const nextFuel = tech.fuelTankLevel < 4 ? FUEL_TANK_LEVELS[tech.fuelTankLevel + 1] : null;
+  const canBuyFuel = nextFuel?.upgradeCost ? canAffordCost(money, resources, nextFuel.upgradeCost) : false;
+
+  const curMissile = MISSILE_LEVELS[tech.missileLevel] ?? MISSILE_LEVELS[1];
+  const nextMissile = tech.missileLevel < 4 ? MISSILE_LEVELS[tech.missileLevel + 1] : null;
+  const canBuyMissile = nextMissile?.upgradeCost
+    ? canAffordCost(money, resources, nextMissile.upgradeCost)
+    : false;
+
+  const curThermo = THERMO_GUN_LEVELS[tech.thermoGunLevel] ?? THERMO_GUN_LEVELS[0];
+  const nextThermo = tech.thermoGunLevel < 4 ? THERMO_GUN_LEVELS[tech.thermoGunLevel + 1] : null;
+  const canBuyThermo = nextThermo?.upgradeCost
+    ? canAffordCost(money, resources, nextThermo.upgradeCost)
+    : false;
+
+  const curAtmo = ATMO_GUN_LEVELS[tech.atmoGunLevel] ?? ATMO_GUN_LEVELS[0];
+  const nextAtmo = tech.atmoGunLevel < 4 ? ATMO_GUN_LEVELS[tech.atmoGunLevel + 1] : null;
+  const canBuyAtmo = nextAtmo?.upgradeCost
+    ? canAffordCost(money, resources, nextAtmo.upgradeCost)
+    : false;
+
   const curLaser = LASER_LEVELS[tech.laserLevel] ?? LASER_LEVELS[1];
   const nextLaser = tech.laserLevel < 5 ? LASER_LEVELS[tech.laserLevel + 1] : null;
   const canBuyLaser = nextLaser?.upgradeCost ? canAffordCost(money, resources, nextLaser.upgradeCost) : false;
@@ -88,64 +133,233 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
     ? canAffordCost(money, resources, nextBooster.upgradeCost)
     : false;
 
+  const getOwnedDisplay = (id: ShopConsumableId): string => {
+    switch (id) {
+      case 'missiles_5':
+      case 'missiles_10':
+        return `${inventory.missilesCount} шт`;
+      case 'thermo_30':
+      case 'thermo_60':
+        return `${Math.round(inventory.thermoSeconds)} сек`;
+      case 'atmo_30':
+      case 'atmo_60':
+        return `${Math.round(inventory.atmoSeconds)} сек`;
+      case 'colony_kit':
+        return `${inventory.colonyKits} шт`;
+    }
+  };
+
   return (
-    <div data-testid="equipment-shop-panel" className={compact ? 'space-y-2.5' : 'space-y-3.5'}>
-      {/* Расходники и постройки */}
-      <div className="space-y-1.5">
-        <div className="text-[11px] font-display font-bold uppercase tracking-wide text-[#8ECAE6] flex items-center gap-1.5">
-          <ShoppingBag className="w-3.5 h-3.5" />
-          <span>Снаряжение и Строения</span>
+    <div data-testid="equipment-shop-panel" className={compact ? 'space-y-3' : 'space-y-4'}>
+      {/* 1. Терраформ-пушки (Термо и Атмо покупаются отдельно!) */}
+      <div className="space-y-2">
+        <div className="text-[11px] font-display font-bold uppercase tracking-wide text-[#54B878]">
+          Терраформ-пушки (Ур. 0–4)
         </div>
 
-        {SHOP_CONSUMABLES.map((item) => {
-          const affordable = canAffordCost(money, resources, item.cost);
-          const ownedCount =
-            item.id === 'terra_pack' ? inventory.terraCharges : inventory.colonyKits;
-          const Icon = item.id === 'terra_pack' ? Zap : Building2;
-          return (
-            <div
-              key={item.id}
-              className="rounded-xl bg-[#122230] border border-[#48BFE3]/25 p-2.5 space-y-1.5"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <Icon className="w-3.5 h-3.5 text-[#48BFE3] shrink-0" />
-                    <span className="font-display font-bold text-xs text-[#EAF4FA]">
-                      {item.name}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-[#8DAAC0] mt-0.5 leading-snug">{item.desc}</p>
+        {/* Термо-пушка [6] */}
+        <div className="rounded-xl bg-[#122230] border border-[#FF7D45]/40 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Thermometer className="w-4 h-4 text-[#FF7D45] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  {curThermo.name}
                 </div>
-                <span className="hud-num text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#0E1B26] text-[#54B878] border border-[#54B878]/40 shrink-0">
-                  Есть: {ownedCount}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <PriceRow cost={item.cost} money={money} resources={resources} />
-                <button
-                  type="button"
-                  data-testid={`buy-${item.id}`}
-                  disabled={!affordable}
-                  onClick={() => {
-                    spaceAudio.playBuildStage();
-                    onBuyConsumable(item.id);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-[#E87A30] hover:bg-[#F38C45] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
-                >
-                  Купить
-                </button>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  {tech.thermoGunLevel > 0
+                    ? `Скорость ${curThermo.shiftPerSec.toFixed(3)}/с · Топливо: ${Math.round(inventory.thermoSeconds)}с`
+                    : 'Не установлена · Инструмент [6] Темп.'}
+                </div>
               </div>
             </div>
-          );
-        })}
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#2A1C16] text-[#FF7D45] border border-[#FF7D45]/50 shrink-0">
+              Ур.{tech.thermoGunLevel}/4
+            </span>
+          </div>
+
+          {nextThermo && nextThermo.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  {tech.thermoGunLevel === 0 ? 'Купить: ' : 'След.: '}
+                  {nextThermo.name} ({nextThermo.shiftPerSec.toFixed(3)}/с)
+                </div>
+                <PriceRow cost={nextThermo.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-thermo-gun-btn"
+                disabled={!canBuyThermo}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeThermoGun();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#E87A30] hover:bg-[#F38C45] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                {tech.thermoGunLevel === 0 ? 'Купить' : 'Улучшить'}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный уровень Термо-пушки!</span>
+            </div>
+          )}
+        </div>
+
+        {/* Атмо-пушка [7] */}
+        <div className="rounded-xl bg-[#122230] border border-[#54B878]/40 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Wind className="w-4 h-4 text-[#54B878] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  {curAtmo.name}
+                </div>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  {tech.atmoGunLevel > 0
+                    ? `Скорость ${curAtmo.shiftPerSec.toFixed(3)}/с · Топливо: ${Math.round(inventory.atmoSeconds)}с`
+                    : 'Не установлена · Инструмент [7] Атмосф.'}
+                </div>
+              </div>
+            </div>
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#142D24] text-[#54B878] border border-[#54B878]/50 shrink-0">
+              Ур.{tech.atmoGunLevel}/4
+            </span>
+          </div>
+
+          {nextAtmo && nextAtmo.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  {tech.atmoGunLevel === 0 ? 'Купить: ' : 'След.: '}
+                  {nextAtmo.name} ({nextAtmo.shiftPerSec.toFixed(3)}/с)
+                </div>
+                <PriceRow cost={nextAtmo.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-atmo-gun-btn"
+                disabled={!canBuyAtmo}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeAtmoGun();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                {tech.atmoGunLevel === 0 ? 'Купить' : 'Улучшить'}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный уровень Атмо-пушки!</span>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Технологии корабля: Усиленные лазеры и Усиленные ускорители (Ур. 1..5) */}
+      {/* 2. Топливные баки, Ракеты, Лазеры, Ускорители */}
       <div className="space-y-2">
         <div className="text-[11px] font-display font-bold uppercase tracking-wide text-[#F5C242]">
-          Боевые и лётные модули (Ур. 1–5)
+          Баки, Ракеты и Системы корабля
+        </div>
+
+        {/* Топливные баки */}
+        <div className="rounded-xl bg-[#122230] border border-[#48BFE3]/40 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Fuel className="w-4 h-4 text-[#48BFE3] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  {curFuel.name}
+                </div>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  Ёмкость бака: {curFuel.capacity} ед. топлива
+                </div>
+              </div>
+            </div>
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#12293A] text-[#48BFE3] border border-[#48BFE3]/50 shrink-0">
+              Ур.{tech.fuelTankLevel}/4
+            </span>
+          </div>
+
+          {nextFuel && nextFuel.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  След.: {nextFuel.name} ({nextFuel.capacity} ед.)
+                </div>
+                <PriceRow cost={nextFuel.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-fuel-tank-btn"
+                disabled={!canBuyFuel}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeFuelTank();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#48BFE3] hover:bg-[#62CEEE] disabled:bg-[#233443] disabled:text-[#7D97AB] text-[#0B1722] font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                Улучшить
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный объём баков (420 ед.)!</span>
+            </div>
+          )}
+        </div>
+
+        {/* Ракеты [4] / [R] */}
+        <div className="rounded-xl bg-[#122230] border border-[#E87A30]/40 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Rocket className="w-4 h-4 text-[#E87A30] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  {curMissile.name}
+                </div>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  Урон {curMissile.damage} · Взрыв {curMissile.blastRadius} м · КД {curMissile.cooldownSec}с
+                </div>
+              </div>
+            </div>
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#2A1C16] text-[#F5C242] border border-[#E87A30]/50 shrink-0">
+              Ур.{tech.missileLevel}/4
+            </span>
+          </div>
+
+          {nextMissile && nextMissile.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  След.: {nextMissile.name} (Урон {nextMissile.damage})
+                </div>
+                <PriceRow cost={nextMissile.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-missile-btn"
+                disabled={!canBuyMissile}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeMissile();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#E87A30] hover:bg-[#F38C45] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                Улучшить
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный уровень ракет!</span>
+            </div>
+          )}
         </div>
 
         {/* Лазеры */}
@@ -196,7 +410,7 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
           )}
         </div>
 
-        {/* Ускорители (Форсаж Shift) */}
+        {/* Ускорители */}
         <div className="rounded-xl bg-[#122230] border border-[#48BFE3]/35 p-2.5 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -206,7 +420,7 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
                   {curBooster.name}
                 </div>
                 <div className="text-[10px] text-[#8DAAC0] hud-num">
-                  Форсаж ×{curBooster.boostSpeedMult.toFixed(2)} · Запас {curBooster.maxBoostEnergy} · Манёвр ×{curBooster.maneuverMult.toFixed(2)}
+                  Форсаж ×{curBooster.boostSpeedMult.toFixed(2)} · Манёвр ×{curBooster.maneuverMult.toFixed(2)}
                 </div>
               </div>
             </div>
@@ -243,6 +457,63 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
             </div>
           )}
         </div>
+      </div>
+
+      {/* 3. Расходники: ракеты, секунды лучей, наборы колоний */}
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-display font-bold uppercase tracking-wide text-[#8ECAE6] flex items-center gap-1.5">
+          <ShoppingBag className="w-3.5 h-3.5" />
+          <span>Боеприпасы, топливо лучей и колонии</span>
+        </div>
+
+        {SHOP_CONSUMABLES.map((item) => {
+          const affordable = canAffordCost(money, resources, item.cost);
+          const Icon =
+            item.id.startsWith('missiles')
+              ? Rocket
+              : item.id.startsWith('thermo')
+                ? Thermometer
+                : item.id.startsWith('atmo')
+                  ? Wind
+                  : Building2;
+          return (
+            <div
+              key={item.id}
+              className="rounded-xl bg-[#122230] border border-[#48BFE3]/25 p-2.5 space-y-1.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <Icon className="w-3.5 h-3.5 text-[#48BFE3] shrink-0" />
+                    <span className="font-display font-bold text-xs text-[#EAF4FA]">
+                      {item.name}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-[#8DAAC0] mt-0.5 leading-snug">{item.desc}</p>
+                </div>
+                <span className="hud-num text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#0E1B26] text-[#54B878] border border-[#54B878]/40 shrink-0">
+                  {getOwnedDisplay(item.id)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <PriceRow cost={item.cost} money={money} resources={resources} />
+                <button
+                  type="button"
+                  data-testid={`buy-${item.id}`}
+                  disabled={!affordable}
+                  onClick={() => {
+                    spaceAudio.playBuildStage();
+                    onBuyConsumable(item.id);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#E87A30] hover:bg-[#F38C45] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+                >
+                  Купить
+                </button>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

@@ -11,6 +11,7 @@ import {
   createStarterInventory,
   createStarterResources,
   createStarterTech,
+  getFuelTankCapacity,
   type ResourceBag,
   type ResourceType,
   type ShipTechLevels,
@@ -144,7 +145,7 @@ export interface AdventureToSpaceResult {
 // Состояние Космической Эры (Этап 3)
 // ============================================================================
 
-export type SpaceGameMode = 'spaceport' | 'ship_builder' | 'planet_flight' | 'galaxy';
+export type SpaceGameMode = 'ship_builder' | 'planet_flight' | 'galaxy';
 export type FactionOwner = 'player' | 'neutral' | 'hostile' | 'wild';
 
 export interface ShipPartScales {
@@ -163,6 +164,9 @@ export interface ShipConfig {
   engineId: number; // 0..5
   weaponId: number; // 0..5
   accessoryId: number; // 0..5
+  fuelTankId?: number; // 0..3 (Топливные баки)
+  missilePodId?: number; // 0..3 (Ракетные поды)
+  terraformGunId?: number; // 0..2 (Терраформ-пушки)
   scales: ShipPartScales;
   primaryColor: string;
   secondaryColor: string;
@@ -198,6 +202,10 @@ export interface ShipComputedStats {
   terraformingSpeed: number;
   maxSquadSize: number;
   buildCost: number;
+  missileSalvoCount: number; // 2..6 самонаводящихся ракет в залпе
+  missileDamage: number;
+  fuelBonusPct: number; // % доп. запаса топлива/форсажа от баков
+  terraSaveChance: number; // 0..0.45 шанс не потратить заряд терраформирования
   percents: ShipStatPercents;
 }
 
@@ -263,6 +271,12 @@ export interface PlanetData {
   floraSlots: number;
   creatureSlots: number;
   colonyCount: number;
+  /** Уровень колонии игрока (1..4) — ускоряет добычу (с 10 мин до 5 мин) и расширяет склад */
+  colonyLevel: number;
+  /** Отметка времени последнего сбора со склада */
+  lastCollectAt: number;
+  /** Накопленный прогресс текущей единицы ресурса в секундах */
+  miningProgressSec?: number;
   scanned: boolean;
   conquered: boolean;
   isHomeworld?: boolean;
@@ -909,6 +923,162 @@ export const SHIP_ACCESSORIES: ShipModuleOption[] = [
   },
 ];
 
+// ============================================================================
+// СПЕЦМОДУЛИ ФЛАГМАНА (Панель 4): ТОПЛИВНЫЕ БАКИ, РАКЕТНЫЕ ПОДЫ, ТЕРРАФОРМ-ПУШКИ
+// ============================================================================
+
+export const SHIP_FUEL_TANKS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Стандартные баки',
+    desc: 'Базовые бортовые баллоны плазменного топлива',
+    tier: 1,
+    baseCost: 0,
+    speed: 0,
+    shield: 0,
+    energy: 0,
+    warp: 0,
+    weapon: 0,
+    cargo: 0,
+  },
+  {
+    id: 1,
+    name: 'Сдвоенные баки МК-II',
+    desc: '+25% запаса форсажа, +42 энергии и +8 пк дальности варпа',
+    tier: 1,
+    baseCost: 55,
+    speed: 4,
+    shield: 12,
+    energy: 42,
+    warp: 8,
+    weapon: 0,
+    cargo: 2,
+  },
+  {
+    id: 2,
+    name: 'Крио-баки «Аврора»',
+    desc: '+50% запаса форсажа, +78 энергии и +16 пк варпа',
+    tier: 2,
+    baseCost: 105,
+    speed: 6,
+    shield: 24,
+    energy: 78,
+    warp: 16,
+    weapon: 0,
+    cargo: 4,
+  },
+  {
+    id: 3,
+    name: 'Квантовые баки «Гипер»',
+    desc: '+85% запаса форсажа, +120 энергии и +26 пк варпа',
+    tier: 3,
+    baseCost: 170,
+    speed: 10,
+    shield: 36,
+    energy: 120,
+    warp: 26,
+    weapon: 4,
+    cargo: 6,
+  },
+];
+
+export const SHIP_MISSILE_PODS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Поды «Искра» (×2)',
+    desc: 'Базовые подкрыльевые ракеты — залп из 2 самонаводящихся ракет [8]',
+    tier: 1,
+    baseCost: 0,
+    speed: 0,
+    shield: 0,
+    energy: 0,
+    warp: 0,
+    weapon: 0,
+    cargo: 0,
+  },
+  {
+    id: 1,
+    name: 'Ракетные поды «Оса» (×3)',
+    desc: 'Залп из 3 самонаводящихся ракет с повышенным уроном по кораблям',
+    tier: 1,
+    baseCost: 65,
+    speed: -1,
+    shield: 8,
+    energy: 6,
+    warp: 0,
+    weapon: 24,
+    cargo: 0,
+  },
+  {
+    id: 2,
+    name: 'Залп «Шквал» (×4)',
+    desc: 'Сдвоенные подкрыльевые кассеты — залп из 4 тяжёлых ракет',
+    tier: 2,
+    baseCost: 120,
+    speed: -3,
+    shield: 18,
+    energy: 14,
+    warp: 0,
+    weapon: 48,
+    cargo: 0,
+  },
+  {
+    id: 3,
+    name: 'Квантовые торпеды (×6)',
+    desc: 'Элитные анти-дредноутные торпеды — сокрушительный залп из 6 ракет',
+    tier: 3,
+    baseCost: 190,
+    speed: -4,
+    shield: 28,
+    energy: 22,
+    warp: 4,
+    weapon: 76,
+    cargo: 2,
+  },
+];
+
+export const SHIP_TERRAFORM_GUNS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Базовый эмиттер Т-луча',
+    desc: 'Стандартный носовой излучатель климата и био-сканирования',
+    tier: 1,
+    baseCost: 0,
+    speed: 0,
+    shield: 0,
+    energy: 0,
+    warp: 0,
+    weapon: 0,
+    cargo: 0,
+  },
+  {
+    id: 1,
+    name: 'Терраформ-пушка МК-II',
+    desc: '+35% силы климат-луча и 22% шанс сохранить заряд терраформирования',
+    tier: 2,
+    baseCost: 80,
+    speed: 2,
+    shield: 14,
+    energy: 30,
+    warp: 6,
+    weapon: 10,
+    cargo: 4,
+  },
+  {
+    id: 2,
+    name: 'Био-резонатор «Гея»',
+    desc: '+75% силы климат-луча и 45% шанс бесплатного импульса терраформинга',
+    tier: 3,
+    baseCost: 145,
+    speed: 4,
+    shield: 28,
+    energy: 54,
+    warp: 12,
+    weapon: 22,
+    cargo: 8,
+  },
+];
+
 export const SPACEPORT_STAGES = [
   {
     stage: 1 as const,
@@ -950,6 +1120,9 @@ export function normalizeShipConfig(raw: Partial<ShipConfig> | undefined, appear
     engineId: clamp(raw?.engineId ?? 1, 0, SHIP_ENGINES.length - 1),
     weaponId: clamp(raw?.weaponId ?? 1, 0, SHIP_WEAPONS.length - 1),
     accessoryId: clamp(raw?.accessoryId ?? 0, 0, SHIP_ACCESSORIES.length - 1),
+    fuelTankId: clamp(raw?.fuelTankId ?? 0, 0, SHIP_FUEL_TANKS.length - 1),
+    missilePodId: clamp(raw?.missilePodId ?? 0, 0, SHIP_MISSILE_PODS.length - 1),
+    terraformGunId: clamp(raw?.terraformGunId ?? 0, 0, SHIP_TERRAFORM_GUNS.length - 1),
     scales,
     primaryColor: raw?.primaryColor || appearance?.primaryColor || '#E87A30',
     secondaryColor: raw?.secondaryColor || appearance?.secondaryColor || '#F5C242',
@@ -1041,6 +1214,9 @@ export function computeShipStats(rawConfig: ShipConfig, stats: CoreStats): ShipC
   const engine = SHIP_ENGINES[config.engineId] ?? SHIP_ENGINES[0];
   const weapon = SHIP_WEAPONS[config.weaponId] ?? SHIP_WEAPONS[0];
   const acc = SHIP_ACCESSORIES[config.accessoryId] ?? SHIP_ACCESSORIES[0];
+  const fuelTank = SHIP_FUEL_TANKS[config.fuelTankId ?? 0] ?? SHIP_FUEL_TANKS[0];
+  const missilePod = SHIP_MISSILE_PODS[config.missilePodId ?? 0] ?? SHIP_MISSILE_PODS[0];
+  const terraformGun = SHIP_TERRAFORM_GUNS[config.terraformGunId ?? 0] ?? SHIP_TERRAFORM_GUNS[0];
   const cap = computeCaptainBonuses(stats);
 
   const parts: { opt: ShipModuleOption; scale: number; key: keyof ShipPartScales }[] = [
@@ -1081,12 +1257,33 @@ export function computeShipStats(rawConfig: ShipConfig, stats: CoreStats): ShipC
     weaponRaw += p.opt.weapon * m;
   }
 
+  // Спецмодули (Топливные баки, Ракетные поды, Терраформ-пушки)
+  for (const special of [fuelTank, missilePod, terraformGun]) {
+    buildCost += special.baseCost;
+    speedRaw += special.speed;
+    shieldRaw += special.shield;
+    energyRaw += special.energy;
+    warpRaw += special.warp;
+    weaponRaw += special.weapon;
+    cargoRaw += special.cargo;
+  }
+
   const speed = clamp(Math.round(speedRaw), 10, SHIP_STAT_MAX.speed);
   const shield = clamp(Math.round(shieldRaw), 30, SHIP_STAT_MAX.shield);
   const maxEnergy = clamp(Math.round(energyRaw), 40, SHIP_STAT_MAX.energy);
   const warpRange = clamp(Math.round(warpRaw), 10, SHIP_STAT_MAX.warp);
   const weaponPower = clamp(Math.round(weaponRaw), 8, SHIP_STAT_MAX.weapon);
   const cargoCapacity = clamp(Math.round(cargoRaw), 4, SHIP_STAT_MAX.cargo);
+
+  const missileSalvoMap = [2, 3, 4, 6];
+  const missileBaseDmgMap = [42, 62, 85, 125];
+  const fuelBonusMap = [0, 25, 50, 85];
+  const terraMultMap = [1.0, 1.35, 1.75];
+  const terraSaveMap = [0, 0.22, 0.45];
+
+  const mIdx = clamp(config.missilePodId ?? 0, 0, 3);
+  const fIdx = clamp(config.fuelTankId ?? 0, 0, 3);
+  const tIdx = clamp(config.terraformGunId ?? 0, 0, 2);
 
   return {
     speed,
@@ -1095,9 +1292,13 @@ export function computeShipStats(rawConfig: ShipConfig, stats: CoreStats): ShipC
     warpRange,
     weaponPower,
     cargoCapacity,
-    terraformingSpeed: cap.terraformingSpeedMult,
+    terraformingSpeed: Number((cap.terraformingSpeedMult * terraMultMap[tIdx]).toFixed(2)),
     maxSquadSize: cap.maxSquadSize,
     buildCost,
+    missileSalvoCount: missileSalvoMap[mIdx],
+    missileDamage: Math.round(missileBaseDmgMap[mIdx] + weaponPower * 0.45),
+    fuelBonusPct: fuelBonusMap[fIdx],
+    terraSaveChance: terraSaveMap[tIdx],
     percents: {
       speedPct: Math.min(100, Math.round((speed / SHIP_STAT_MAX.speed) * 100)),
       shieldPct: Math.min(100, Math.round((shield / SHIP_STAT_MAX.shield) * 100)),
@@ -1140,6 +1341,9 @@ export function createShipConfigFromAppearance(appearance: CreatureAppearance): 
     engineId: 1, // Сдвоенная плазма (75)
     weaponId: 1, // Импульсный лазер (70)
     accessoryId: 0, // Без обвеса (0) -> Итого 365 / 400 очков!
+    fuelTankId: 0, // Стандартные баки (видимые на корабле, 0 очк.)
+    missilePodId: 0, // Поды «Искра» (видимые под крыльями, 0 очк.)
+    terraformGunId: 0, // Базовый Т-эмиттер (0 очк.)
     scales: { ...DEFAULT_PART_SCALES },
     primaryColor: appearance.primaryColor || '#E87A30',
     secondaryColor: appearance.secondaryColor || '#F5C242',
@@ -1185,8 +1389,11 @@ export function applyStage2PayloadToSave(
     };
   });
 
+  const starterTech = existingSave?.tech ?? createStarterTech();
+  const tankCap = getFuelTankCapacity(starterTech.fuelTankLevel);
+
   return {
-    version: 3,
+    version: 4,
     species: payload.species || 'Звёздный Пионер',
     diet: payload.diet || 'omnivore',
     appearance: payload.appearance,
@@ -1202,11 +1409,11 @@ export function applyStage2PayloadToSave(
     credits: startingMoney,
     resources: existingSave?.resources ?? createStarterResources(),
     inventory: existingSave?.inventory ?? createStarterInventory(),
-    tech: existingSave?.tech ?? createStarterTech(),
+    tech: starterTech,
     unlockedModules: existingSave?.unlockedModules ?? [],
     factionRelations: existingSave?.factionRelations ?? createDefaultFactionRelations(),
     lastProductionTickAt: Date.now(),
-    spaceportStage: existingSave?.spaceportStage ?? 0,
+    spaceportStage: 3,
     squad: normalizedSquad,
     heroPartsSnapshot: payload.heroPartsSnapshot,
     room: payload.room ?? null,
@@ -1216,7 +1423,7 @@ export function applyStage2PayloadToSave(
     shipConfig: syncedShipConfig,
     shipHullHp: computed.shield,
     shipShield: computed.shield,
-    shipEnergy: computed.maxEnergy,
+    shipEnergy: tankCap,
     cargo: existingSave?.cargo ?? [
       {
         id: 'starter-flora-1',
@@ -1240,7 +1447,7 @@ export function applyStage2PayloadToSave(
     currentSystemId: homeSystem.id,
     currentPlanetId: homePlanet.id,
     processedMissionIds: existingSave?.processedMissionIds ?? [],
-    lastMode: 'spaceport',
+    lastMode: 'planet_flight',
   };
 }
 
@@ -1299,6 +1506,7 @@ export function applyAdventureResultToSave(
     }));
 
     const refreshedShipStats = computeShipStats(save.shipConfig, nextStats);
+    const maxFuel = getFuelTankCapacity(save.tech?.fuelTankLevel ?? 1);
 
     const nextSave: SpaceSaveState = {
       ...save,
@@ -1315,7 +1523,7 @@ export function applyAdventureResultToSave(
       squad: nextSquad,
       shipHullHp: refreshedShipStats.shield,
       shipShield: refreshedShipStats.shield,
-      shipEnergy: refreshedShipStats.maxEnergy,
+      shipEnergy: maxFuel,
       // Галактика и статус захвата планет не трогаем — возвращаем корабль на орбиту родной планеты
       currentSystemId: home?.system.id ?? save.currentSystemId,
       currentPlanetId: home?.planet.id ?? save.currentPlanetId,

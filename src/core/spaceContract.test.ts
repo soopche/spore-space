@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   AdventureToSpaceResult,
   BASE_SHIP_BUILD_BUDGET,
+  SHIP_FUEL_TANKS,
+  SHIP_MISSILE_PODS,
+  SHIP_TERRAFORM_GUNS,
   SHIP_WEAPONS,
   Stage2ToSpacePayload,
   applyAdventureResultToSave,
@@ -30,19 +33,29 @@ import {
   syncGalaxyOwnersWithRelations,
 } from './spaceFactions';
 import {
-  DNA_TO_MONEY_RATE,
+  DNA_PER_MONEY,
   INITIAL_SPACE_MONEY,
   advanceGalaxyProduction,
   convertStage2DnaToMoney,
+  getColonyMiningIntervalSec,
+  getFuelTankCapacity,
+  getRefuelCost,
   getShipModuleUnlockCost,
   harvestPlanetStorage,
   spendCost,
 } from './spaceEconomy';
 import {
+  applyDamageToEnemyShip,
   applyDamageToPlayerVitals,
+  computeCityBaseDamageMultiplier,
+  createPlayerMissileProjectile,
   getPlanetFlightProfile,
+  getTotalWavesForPlanet,
+  getWaveShipCount,
   segmentHitsSphere,
   spawnOrbitalShipsForPlanet,
+  spawnWaveShipsForPlanet,
+  stepHomingVelocity,
   stepOrbitalShips,
   tickPlayerVitalsRegen,
 } from './planetCombat';
@@ -122,7 +135,9 @@ test('Galaxy generator produces 24 systems, 6 races, 2-5 planets with 0-2 popula
 
   const dist = calculateSystemDistance(galaxy[0], galaxy[1]);
   assert.ok(dist > 0);
-  assert.ok(calculateWarpEnergyCost(dist) >= 8);
+  const warpCost = calculateWarpEnergyCost(dist);
+  assert.equal(warpCost, Math.round(35 + dist * 2.2));
+  assert.ok(warpCost >= 35);
 });
 
 test('Stage 2 #dna= payload keeps Hero Level 18 & Squad while Ship starts at Level 1 with 400 build points', () => {
@@ -463,25 +478,25 @@ test('home_resupply #result= updates squad & hero without altering galaxy conque
   assert.equal(second.applied, false);
 });
 
-test('DNA converter strictly exchanges 1 Stage 2 DNA = 50 Space Money with safe clamping', () => {
-  assert.equal(DNA_TO_MONEY_RATE, 50);
-  const step1 = convertStage2DnaToMoney(100, INITIAL_SPACE_MONEY, 10);
-  assert.equal(step1.convertedDna, 10);
-  assert.equal(step1.moneyGained, 500);
-  assert.equal(step1.nextDnaReserve, 90);
-  assert.equal(step1.nextMoney, 2000);
+test('DNA converter strictly exchanges 50 Stage 2 DNA = 1 Space Money with remainder preserved', () => {
+  assert.equal(DNA_PER_MONEY, 50);
+  const step1 = convertStage2DnaToMoney(175, INITIAL_SPACE_MONEY, 175);
+  assert.equal(step1.convertedDna, 150);
+  assert.equal(step1.moneyGained, 3);
+  assert.equal(step1.nextDnaReserve, 25);
+  assert.equal(step1.nextMoney, INITIAL_SPACE_MONEY + 3);
 
-  const step2 = convertStage2DnaToMoney(step1.nextDnaReserve, step1.nextMoney, 50);
-  assert.equal(step2.convertedDna, 50);
-  assert.equal(step2.moneyGained, 2500);
-  assert.equal(step2.nextDnaReserve, 40);
-  assert.equal(step2.nextMoney, 4500);
+  // Меньше 50 ДНК не обменивается
+  const tooSmall = convertStage2DnaToMoney(25, step1.nextMoney, 25);
+  assert.equal(tooSmall.convertedDna, 0);
+  assert.equal(tooSmall.moneyGained, 0);
+  assert.equal(tooSmall.nextDnaReserve, 25);
 
-  // Попытка обменять больше остатка безопасно ограничивается остатком
-  const stepAll = convertStage2DnaToMoney(step2.nextDnaReserve, step2.nextMoney, 999);
-  assert.equal(stepAll.convertedDna, 40);
-  assert.equal(stepAll.nextDnaReserve, 0);
-  assert.equal(stepAll.nextMoney, 6500);
+  const stepBig = convertStage2DnaToMoney(1500, 1000, 500);
+  assert.equal(stepBig.convertedDna, 500);
+  assert.equal(stepBig.moneyGained, 10);
+  assert.equal(stepBig.nextDnaReserve, 1000);
+  assert.equal(stepBig.nextMoney, 1010);
 });
 
 test('Race-wide diplomacy syncs all systems and planets of a race simultaneously', () => {
@@ -516,19 +531,33 @@ test('Race-wide diplomacy syncs all systems and planets of a race simultaneously
   }
 });
 
-test('Passive colony mining respects storageCap, harvests cleanly, and enforces Tier 2/3 module unlock costs', () => {
+test('Slow colony mining (10 min -> 5 min), storageCap, refuel costs, and Tier 2/3 module unlock costs', () => {
+  assert.equal(getColonyMiningIntervalSec(0, 1), 600);
+  assert.equal(getColonyMiningIntervalSec(3, 4), 300);
+  assert.equal(getFuelTankCapacity(1), 100);
+  assert.equal(getFuelTankCapacity(2), 180);
+  assert.equal(getFuelTankCapacity(3), 280);
+  assert.equal(getFuelTankCapacity(4), 420);
+
+  assert.equal(getRefuelCost(50, 'player'), 0);
+  const alliedCost = getRefuelCost(50, 'allied')!;
+  const neutralCost = getRefuelCost(50, 'neutral')!;
+  assert.ok(alliedCost > 0 && neutralCost > alliedCost);
+  assert.equal(getRefuelCost(50, 'war'), null);
+
   const save = createDefaultTestSave();
   const home = save.galaxy[0].planets[0];
   home.storedResources = 0;
+  home.miningProgressSec = 0;
 
-  // Прокручиваем 120 секунд добычи
-  const advanced = advanceGalaxyProduction(save.galaxy, 120);
+  // Прокручиваем 600 секунд (10 минут) — должно добыться >= 1 единицы ресурса
+  const advanced = advanceGalaxyProduction(save.galaxy, 600);
   const minedHome = advanced[0].planets[0];
-  assert.ok(minedHome.storedResources > 0, 'colony should passively mine resources');
+  assert.ok(minedHome.storedResources >= 1, 'colony should passively mine at least 1 unit after 600s');
   assert.ok(minedHome.storedResources <= minedHome.storageCap);
 
   // Долгое ожидание не превышает склад storageCap
-  const capped = advanceGalaxyProduction(advanced, 10_000);
+  const capped = advanceGalaxyProduction(advanced, 100_000);
   assert.equal(capped[0].planets[0].storedResources, capped[0].planets[0].storageCap);
 
   // Сбор со склада
@@ -670,6 +699,7 @@ test('Legacy evo_space_save_v1 without new patch fields migrates cleanly without
     credits: 3400,
     dnaPoints: 220,
     spaceportStage: 3,
+    lastMode: 'spaceport',
     squad: fresh.squad,
     galaxy: fresh.galaxy.slice(0, 6).map((sys) => {
       const { factionId: _fid, factionColor: _fc, ...legacySys } = sys;
@@ -683,6 +713,8 @@ test('Legacy evo_space_save_v1 without new patch fields migrates cleanly without
             storedResources: _sr,
             storageCap: _cap,
             factionId: _pfid,
+            colonyLevel: _cl,
+            lastCollectAt: _lca,
             ...legacyPlanet
           } = p;
           return legacyPlanet;
@@ -695,13 +727,124 @@ test('Legacy evo_space_save_v1 without new patch fields migrates cleanly without
 
   const migrated = migrateSpaceSave(legacyRaw);
   assert.ok(migrated, 'legacy save should migrate cleanly');
-  assert.equal(migrated!.version, 3);
+  assert.equal(migrated!.version, 4);
+  assert.equal(migrated!.lastMode, 'planet_flight', 'legacy spaceport mode must migrate to planet_flight');
   assert.equal(migrated!.money, 3400);
   assert.equal(migrated!.stage2DnaReserve, 220);
   assert.equal(migrated!.tech.laserLevel, 1);
   assert.equal(migrated!.tech.boosterLevel, 1);
-  assert.ok(migrated!.inventory.terraCharges >= 1);
+  assert.equal(migrated!.tech.fuelTankLevel, 1);
+  assert.equal(migrated!.tech.missileLevel, 1);
+  assert.equal(migrated!.tech.thermoGunLevel, 0);
+  assert.equal(migrated!.tech.atmoGunLevel, 0);
+  assert.equal(migrated!.inventory.missilesCount, 5);
   assert.equal(migrated!.factionRelations.zark, 'war');
   assert.ok(migrated!.galaxy[0].planets[0].flightRadius >= 20);
   assert.ok(migrated!.galaxy[0].planets[0].storageCap > 0);
+  assert.equal(migrated!.galaxy[0].planets[0].colonyLevel, 1);
+});
+
+test('Fuel tanks, missile pods, and terraform guns scale stats cleanly without breaking Lv.1 400-pt budget', () => {
+  const save = createDefaultTestSave();
+  assert.ok(SHIP_FUEL_TANKS.length >= 4);
+  assert.ok(SHIP_MISSILE_PODS.length >= 4);
+  assert.ok(SHIP_TERRAFORM_GUNS.length >= 3);
+
+  const starter = computeShipStats(save.shipConfig, save.stats);
+  assert.ok(starter.buildCost <= 400);
+  assert.equal(starter.missileSalvoCount, 2);
+  assert.equal(starter.fuelBonusPct, 0);
+  assert.equal(starter.terraSaveChance, 0);
+
+  const upgraded = computeShipStats(
+    {
+      ...save.shipConfig,
+      fuelTankId: 3,
+      missilePodId: 3,
+      terraformGunId: 2,
+    },
+    save.stats,
+  );
+  assert.equal(upgraded.missileSalvoCount, 6);
+  assert.ok(upgraded.missileDamage > starter.missileDamage);
+  assert.equal(upgraded.fuelBonusPct, 85);
+  assert.equal(upgraded.terraSaveChance, 0.45);
+  assert.ok(upgraded.warpRange > starter.warpRange);
+  assert.ok(upgraded.weaponPower > starter.weaponPower);
+});
+
+test('Escalating waves (2..6 ships), Cruisers on Wave 2+, Boss Dreadnought, shield absorption, and Citadel AA shield', () => {
+  assert.deepEqual(
+    [1, 2, 3, 4, 5].map((w) => getWaveShipCount(w)),
+    [2, 3, 4, 5, 6],
+  );
+  assert.equal(computeCityBaseDamageMultiplier(4), 0.15);
+  assert.equal(computeCityBaseDamageMultiplier(0), 1.0);
+
+  const save = createDefaultTestSave();
+  const zarkSys = save.galaxy.find((s) => s.factionId === 'zark')!;
+  const zarkPlanet = zarkSys.planets.find((p) => p.factionId === 'zark')!;
+  const profile = getPlanetFlightProfile(zarkPlanet.sizeClass, zarkPlanet.flightRadius);
+  const totalWaves = getTotalWavesForPlanet(zarkPlanet);
+  assert.ok(totalWaves >= 2 && totalWaves <= 5);
+
+  const wave1 = spawnWaveShipsForPlanet(
+    zarkPlanet,
+    1,
+    totalWaves,
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+    profile.defaultAlt,
+    'Зарк',
+    { forceBoss: false },
+  );
+  assert.equal(wave1.length, 2);
+  assert.equal(wave1.some((s) => s.shipClass === 'boss'), false);
+
+  const wave2 = spawnWaveShipsForPlanet(
+    zarkPlanet,
+    2,
+    totalWaves,
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+    profile.defaultAlt,
+    'Зарк',
+    { forceBoss: false },
+  );
+  assert.equal(wave2.length, 3);
+  assert.ok(wave2.some((s) => s.shipClass === 'cruiser'), 'Wave 2 should include a Cruiser');
+
+  const finalWave = spawnWaveShipsForPlanet(
+    zarkPlanet,
+    totalWaves,
+    totalWaves,
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+    profile.defaultAlt,
+    'Зарк',
+    { forceBoss: true },
+  );
+  const boss = finalWave.find((s) => s.shipClass === 'boss');
+  assert.ok(boss, 'Final wave must spawn a Boss Dreadnought');
+  assert.ok(boss!.maxHp >= 750, 'Boss should have high HP pool');
+  assert.ok(boss!.maxShield > 0, 'Boss should have energy shields');
+
+  // Проверка поглощения урона щитом Босса
+  const afterHit = applyDamageToEnemyShip(boss!, 100);
+  assert.equal(afterHit.nextShip.shield, boss!.shield - 100);
+  assert.equal(afterHit.nextShip.hp, boss!.hp);
+
+  // Homing missile steers toward moving target
+  const missile = createPlayerMissileProjectile(
+    'm1',
+    { x: 0, y: 50, z: 0 },
+    { x: 10, y: 50, z: 10 },
+    2,
+    boss!.id,
+    true,
+  );
+  assert.equal(missile.isMissile, true);
+  assert.ok((missile.blastRadius ?? 0) > 0);
+  const steered = stepHomingVelocity(missile.pos, missile.vel, { x: -20, y: 50, z: 15 }, 6.8, 0.1);
+  assert.ok(steered.x < missile.vel.x, 'homing missile should curve left toward target at x=-20');
 });

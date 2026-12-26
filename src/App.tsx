@@ -4,7 +4,6 @@ import {
   AdventureToSpaceResult,
   CargoItem,
   PlanetData,
-  SPACEPORT_STAGES,
   ShipConfig,
   ShipModuleOption,
   SpaceGameMode,
@@ -19,14 +18,23 @@ import {
 } from './core/spaceContract';
 import { generateGalaxy } from './core/galaxyGenerator';
 import {
+  ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
+  FUEL_TANK_LEVELS,
   LASER_LEVELS,
+  MISSILE_LEVELS,
   RESOURCE_META,
   ResourceType,
   SHOP_CONSUMABLES,
+  ShipModuleCategory,
+  ShopConsumableId,
+  THERMO_GUN_LEVELS,
   addResources,
   advanceGalaxyProduction,
   convertStage2DnaToMoney,
+  getColonyUpgradeCost,
+  getFuelTankCapacity,
+  getRefuelCost,
   getShipModuleUnlockCost,
   harvestPlanetStorage,
   makeModuleUnlockKey,
@@ -39,6 +47,7 @@ import {
   setFactionRelation,
   syncGalaxyOwnersWithRelations,
 } from './core/spaceFactions';
+import type { EnemyShipClass } from './core/planetCombat';
 import {
   STAGE2_URL,
   buildAdventureMission,
@@ -52,11 +61,11 @@ import {
   parseIncomingHash,
   saveSpaceSave,
 } from './core/missionBridge';
-import { SpaceportScene } from './components/SpaceportScene';
+import { TitleOrbitScene } from './components/TitleOrbitScene';
 import { ShipBuilder } from './components/ShipBuilder';
 import { PlanetFlightScene } from './components/PlanetFlightScene';
 import { GalaxyScene } from './components/GalaxyScene';
-import { SpaceHUD } from './components/SpaceHUD';
+import { HudVisibilityMode, SpaceHUD } from './components/SpaceHUD';
 import { DnaConverterModal } from './components/DnaConverterModal';
 import { DiplomacyModal } from './components/DiplomacyModal';
 import { EquipmentShopPanel } from './components/EquipmentShopPanel';
@@ -68,8 +77,12 @@ export default function App() {
   const [save, setSave] = useState<SpaceSaveState | null>(null);
   const [hasExistingSave, setHasExistingSave] = useState(false);
   const [screen, setScreen] = useState<ScreenState>('title');
-  const [mode, setMode] = useState<SpaceGameMode>('spaceport');
+  const [mode, setMode] = useState<SpaceGameMode>('planet_flight');
   const [paused, setPaused] = useState(false);
+  const [hudVisibility, setHudVisibility] = useState<HudVisibilityMode>('full');
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
+  );
   const [toast, setToast] = useState<string | null>(null);
   const [showDnaModal, setShowDnaModal] = useState(false);
   const [showShopModal, setShowShopModal] = useState(false);
@@ -80,8 +93,10 @@ export default function App() {
     result: AdventureToSpaceResult;
     planetName: string;
   } | null>(null);
+  const [devBossWaveTrigger, setDevBossWaveTrigger] = useState(0);
 
   const toastTimerRef = useRef<number>(0);
+  const autoFullscreenTriedRef = useRef<boolean>(false);
 
   const notify = useCallback((msg: string, durationMs = 4500) => {
     setToast(msg);
@@ -89,7 +104,49 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
 
-  // Первичная инициализация: проверка #dna= / #result= / localStorage (с безопасной миграцией) / ?autostart=1
+  const cycleHudVisibility = useCallback(() => {
+    setHudVisibility((prev) =>
+      prev === 'full' ? 'minimal' : prev === 'minimal' ? 'clean' : 'full',
+    );
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    } else {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  // Синхронизация состояния полноэкранного режима
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Однократный мягкий автопереход в полноэкранный режим по первому клику/нажатию внутри игры
+  useEffect(() => {
+    if (screen !== 'playing' || autoFullscreenTriedRef.current) return;
+    const onFirstInteraction = () => {
+      if (autoFullscreenTriedRef.current) return;
+      autoFullscreenTriedRef.current = true;
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+      window.removeEventListener('pointerdown', onFirstInteraction);
+      window.removeEventListener('keydown', onFirstInteraction);
+    };
+    window.addEventListener('pointerdown', onFirstInteraction, { passive: true });
+    window.addEventListener('keydown', onFirstInteraction, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstInteraction);
+      window.removeEventListener('keydown', onFirstInteraction);
+    };
+  }, [screen]);
+
+  // Первичная инициализация: #dna= / #result= / localStorage (миграция) / ?autostart=1
   useEffect(() => {
     const existing = loadSpaceSave();
     setHasExistingSave(Boolean(existing));
@@ -104,10 +161,10 @@ export default function App() {
       clearUrlHash();
       setSave(imported);
       setHasExistingSave(true);
-      setMode('spaceport');
+      setMode('planet_flight');
       setScreen('playing');
       notify(
-        `Добро пожаловать в Космическую Эру, «${imported.species}»! Запас ДНК (${imported.stage2DnaReserve}) сохранён отдельно.`,
+        `Добро пожаловать в Космическую Эру, «${imported.species}»! Запас ДНК (${imported.stage2DnaReserve}) сохранён (50 ДНК = 1 Деньги).`,
       );
       return;
     }
@@ -146,9 +203,8 @@ export default function App() {
     }
 
     let previewSave = existing ?? createDefaultTestSave();
-    // Начисляем пассивную добычу за время с последнего тика (до 5 мин оффлайн-бонуса)
     const elapsedSec = Math.min(
-      300,
+      600,
       Math.max(0, (Date.now() - (previewSave.lastProductionTickAt || Date.now())) / 1000),
     );
     if (elapsedSec > 5) {
@@ -163,7 +219,7 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
       saveSpaceSave(previewSave);
-      setMode(previewSave.spaceportStage >= 3 ? previewSave.lastMode : 'spaceport');
+      setMode(previewSave.lastMode || 'planet_flight');
       setScreen('playing');
     }
   }, [notify]);
@@ -187,6 +243,11 @@ export default function App() {
     return computeShipStats(active.shipConfig, active.stats);
   }, [save]);
 
+  const maxFuel = useMemo(() => {
+    if (!save) return getFuelTankCapacity(1);
+    return getFuelTankCapacity(save.tech.fuelTankLevel);
+  }, [save]);
+
   const currentPlanet = useMemo(() => {
     if (!save) return null;
     const found = findPlanetInGalaxy(save.galaxy, save.currentPlanetId);
@@ -198,26 +259,21 @@ export default function App() {
     return save.galaxy.find((s) => s.id === save.currentSystemId) ?? save.galaxy[0] ?? null;
   }, [save]);
 
-  // Регенерация энергии + пассивная добыча ресурсов колониями игрока каждые 2 секунды
+  // Медленная пассивная добыча ресурсов колониями игрока (1 тик/сек для живого таймера MM:SS, без быстрого регена топлива!)
   useEffect(() => {
     if (screen !== 'playing' || paused) return;
     const id = window.setInterval(() => {
       setSave((prev) => {
         if (!prev) return prev;
-        const maxE = computeShipStats(prev.shipConfig, prev.stats).maxEnergy;
-        const nextEnergy = Math.min(maxE, prev.shipEnergy + 6);
-        const nextGalaxy = advanceGalaxyProduction(prev.galaxy, 2);
-        if (nextEnergy === prev.shipEnergy && nextGalaxy === prev.galaxy) {
-          return prev;
-        }
+        const nextGalaxy = advanceGalaxyProduction(prev.galaxy, 1);
+        if (nextGalaxy === prev.galaxy) return prev;
         return {
           ...prev,
-          shipEnergy: nextEnergy,
           galaxy: nextGalaxy,
           lastProductionTickAt: Date.now(),
         };
       });
-    }, 2000);
+    }, 1000);
     return () => window.clearInterval(id);
   }, [screen, paused]);
 
@@ -227,7 +283,7 @@ export default function App() {
     saveSpaceSave(fresh);
     setSave(fresh);
     setHasExistingSave(true);
-    setMode('spaceport');
+    setMode('planet_flight');
     setScreen('playing');
     setPaused(false);
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -238,12 +294,13 @@ export default function App() {
     const loaded = loadSpaceSave() ?? save ?? createDefaultTestSave();
     saveSpaceSave(loaded);
     setSave(loaded);
-    setMode(loaded.spaceportStage >= 3 ? loaded.lastMode : 'spaceport');
+    setMode(loaded.lastMode || 'planet_flight');
     setScreen('playing');
     setPaused(false);
     (document.activeElement as HTMLElement | null)?.blur?.();
   }, [save]);
 
+  // Глобальные горячие клавиши (Escape, P, H — переключение HUD full/minimal/clean!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -268,6 +325,9 @@ export default function App() {
         } else if (e.code === 'KeyP') {
           e.preventDefault();
           setPaused((p) => !p);
+        } else if (e.code === 'KeyH') {
+          e.preventDefault();
+          cycleHudVisibility();
         }
       }
     };
@@ -281,27 +341,12 @@ export default function App() {
     showDnaModal,
     showShopModal,
     diplomacyFactionId,
+    cycleHudVisibility,
   ]);
 
   // ============================================================================
-  // Игровые обработчики (Космодром, Экономика, ДНК-обмен, Снаряжение, Дипломатия)
+  // Игровые обработчики (Экономика, Баки, Ракеты, Термо/Атмо-пушки, Дипломатия, Бой)
   // ============================================================================
-
-  const handleBuildNextStage = useCallback(() => {
-    setSave((prev) => {
-      if (!prev || prev.spaceportStage >= 3) return prev;
-      const nextDef = SPACEPORT_STAGES.find((s) => s.stage === prev.spaceportStage + 1);
-      if (!nextDef || prev.money < nextDef.cost) return prev;
-      const nextMoney = prev.money - nextDef.cost;
-      notify(`Построено: «${nextDef.title}» (${nextDef.stage}/3)!`);
-      return {
-        ...prev,
-        money: nextMoney,
-        credits: nextMoney,
-        spaceportStage: nextDef.stage,
-      };
-    });
-  }, [notify]);
 
   const handleChangeShipConfig = useCallback((nextConfig: ShipConfig) => {
     setSave((prev) => {
@@ -312,16 +357,12 @@ export default function App() {
         shipConfig: nextConfig,
         shipHullHp: Math.min(nextStats.shield, Math.max(prev.shipHullHp, nextStats.shield)),
         shipShield: Math.min(nextStats.shield, Math.max(prev.shipShield, nextStats.shield)),
-        shipEnergy: Math.min(nextStats.maxEnergy, Math.max(prev.shipEnergy, nextStats.maxEnergy)),
       };
     });
   }, []);
 
   const handleUnlockShipModule = useCallback(
-    (
-      category: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory',
-      option: ShipModuleOption,
-    ): boolean => {
+    (category: ShipModuleCategory, option: ShipModuleOption): boolean => {
       if (!save) return false;
       const cost = getShipModuleUnlockCost(category, option);
       if (!cost) return true;
@@ -357,7 +398,10 @@ export default function App() {
       setSave((prev) => {
         if (!prev) return prev;
         const res = convertStage2DnaToMoney(prev.stage2DnaReserve, prev.money, requestedDna);
-        if (res.convertedDna <= 0) return prev;
+        if (res.convertedDna <= 0) {
+          notify('Для обмена нужно минимум 50 ДНК (50 ДНК = 1 Деньги).');
+          return prev;
+        }
         notify(`Обменено ${res.convertedDna} ДНК → +${res.moneyGained} Денег!`);
         return {
           ...prev,
@@ -372,7 +416,7 @@ export default function App() {
   );
 
   const handleBuyConsumable = useCallback(
-    (id: 'terra_pack' | 'colony_kit') => {
+    (id: ShopConsumableId) => {
       const def = SHOP_CONSUMABLES.find((c) => c.id === id);
       if (!def) return;
       setSave((prev) => {
@@ -382,17 +426,23 @@ export default function App() {
           notify('Недостаточно Денег или планетарных ресурсов.');
           return prev;
         }
-        const nextInv =
-          id === 'terra_pack'
-            ? { ...prev.inventory, terraCharges: prev.inventory.terraCharges + def.grantAmount }
-            : { ...prev.inventory, colonyKits: prev.inventory.colonyKits + def.grantAmount };
+        const inv = { ...prev.inventory };
+        if (id === 'missiles_5' || id === 'missiles_10') {
+          inv.missilesCount = (inv.missilesCount || 0) + def.grantAmount;
+        } else if (id === 'thermo_30' || id === 'thermo_60') {
+          inv.thermoSeconds = (inv.thermoSeconds || 0) + def.grantAmount;
+        } else if (id === 'atmo_30' || id === 'atmo_60') {
+          inv.atmoSeconds = (inv.atmoSeconds || 0) + def.grantAmount;
+        } else if (id === 'colony_kit') {
+          inv.colonyKits = (inv.colonyKits || 0) + def.grantAmount;
+        }
         notify(`Куплено: ${def.name}!`);
         return {
           ...prev,
           money: paid.nextMoney,
           credits: paid.nextMoney,
           resources: paid.nextResources,
-          inventory: nextInv,
+          inventory: inv,
         };
       });
     },
@@ -441,13 +491,135 @@ export default function App() {
     });
   }, [notify]);
 
-  const handleConsumeTerraCharge = useCallback((): boolean => {
-    if (!save || save.inventory.terraCharges <= 0) return false;
+  const handleUpgradeFuelTank = useCallback(() => {
+    setSave((prev) => {
+      if (!prev || prev.tech.fuelTankLevel >= 4) return prev;
+      const nextSpec = FUEL_TANK_LEVELS[prev.tech.fuelTankLevel + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для улучшения топливного бака.');
+        return prev;
+      }
+      notify(`Установлен ${nextSpec.name}: объём бака ${nextSpec.capacity} топл.!`);
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        shipEnergy: nextSpec.capacity,
+        tech: { ...prev.tech, fuelTankLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleUpgradeMissile = useCallback(() => {
+    setSave((prev) => {
+      if (!prev || prev.tech.missileLevel >= 4) return prev;
+      const nextSpec = MISSILE_LEVELS[prev.tech.missileLevel + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для улучшения ракетных подов.');
+        return prev;
+      }
+      notify(`Установлены ${nextSpec.name} (урон ${nextSpec.damage}, сплеш ${nextSpec.blastRadius}м)!`);
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        tech: { ...prev.tech, missileLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleUpgradeThermoGun = useCallback(() => {
+    setSave((prev) => {
+      if (!prev || prev.tech.thermoGunLevel >= 4) return prev;
+      const nextSpec = THERMO_GUN_LEVELS[prev.tech.thermoGunLevel + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для Термо-пушки.');
+        return prev;
+      }
+      const bonusSec = nextSpec.starterSecondsOnBuy || 0;
+      notify(
+        `Установлена ${nextSpec.name}!${bonusSec > 0 ? ` (+${bonusSec}с топлива луча в комплекте)` : ''}`,
+      );
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        inventory: {
+          ...prev.inventory,
+          thermoSeconds: (prev.inventory.thermoSeconds || 0) + bonusSec,
+        },
+        tech: { ...prev.tech, thermoGunLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleUpgradeAtmoGun = useCallback(() => {
+    setSave((prev) => {
+      if (!prev || prev.tech.atmoGunLevel >= 4) return prev;
+      const nextSpec = ATMO_GUN_LEVELS[prev.tech.atmoGunLevel + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для Атмо-пушки.');
+        return prev;
+      }
+      const bonusSec = nextSpec.starterSecondsOnBuy || 0;
+      notify(
+        `Установлен ${nextSpec.name}!${bonusSec > 0 ? ` (+${bonusSec}с топлива луча в комплекте)` : ''}`,
+      );
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        inventory: {
+          ...prev.inventory,
+          atmoSeconds: (prev.inventory.atmoSeconds || 0) + bonusSec,
+        },
+        tech: { ...prev.tech, atmoGunLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleConsumeBeamSeconds = useCallback((kind: 'thermo' | 'atmo', seconds: number) => {
+    if (seconds <= 0) return;
+    setSave((prev) => {
+      if (!prev) return prev;
+      if (kind === 'thermo') {
+        return {
+          ...prev,
+          inventory: {
+            ...prev.inventory,
+            thermoSeconds: Math.max(0, Number(((prev.inventory.thermoSeconds || 0) - seconds).toFixed(2))),
+          },
+        };
+      }
+      return {
+        ...prev,
+        inventory: {
+          ...prev.inventory,
+          atmoSeconds: Math.max(0, Number(((prev.inventory.atmoSeconds || 0) - seconds).toFixed(2))),
+        },
+      };
+    });
+  }, []);
+
+  const handleConsumeMissile = useCallback((): boolean => {
+    if (!save || (save.inventory.missilesCount || 0) <= 0) return false;
     setSave((prev) =>
-      prev && prev.inventory.terraCharges > 0
+      prev && (prev.inventory.missilesCount || 0) > 0
         ? {
             ...prev,
-            inventory: { ...prev.inventory, terraCharges: prev.inventory.terraCharges - 1 },
+            inventory: { ...prev.inventory, missilesCount: prev.inventory.missilesCount - 1 },
           }
         : prev,
     );
@@ -491,7 +663,7 @@ export default function App() {
       }
       const { nextPlanet, amount, resourceType } = harvestPlanetStorage(found.planet);
       if (amount <= 0) {
-        notify('Склад колонии пока пуст — подождите накопления добычи.');
+        notify('Склад колонии пока пуст — дождитесь завершения цикла добычи.');
         return prev;
       }
       const meta = RESOURCE_META[resourceType];
@@ -512,7 +684,215 @@ export default function App() {
     });
   }, [notify]);
 
-  // Дипломатия (действует сразу на всю расу во всех системах галактики!)
+  const handleUpgradeColony = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const found = findPlanetInGalaxy(prev.galaxy, prev.currentPlanetId);
+      if (!found || found.planet.owner !== 'player' || found.planet.colonyCount <= 0) return prev;
+      const curLvl = Math.max(1, Math.min(4, found.planet.colonyLevel || 1));
+      const costInfo = getColonyUpgradeCost(curLvl);
+      if (!costInfo) {
+        notify('Колония уже достигла максимального 4-го уровня!');
+        return prev;
+      }
+      const paid = spendCost(prev.money, prev.resources, costInfo);
+      if (!paid) {
+        const resParts = (Object.keys(costInfo.resources) as Array<keyof typeof RESOURCE_META>)
+          .filter((k) => (costInfo.resources[k] || 0) > 0)
+          .map((k) => `${costInfo.resources[k]} «${RESOURCE_META[k].shortName}»`);
+        const resStr = resParts.length > 0 ? ` и ${resParts.join(', ')}` : '';
+        notify(`Для улучшения колонии до Ур.${curLvl + 1} нужно ${costInfo.money} Д.${resStr}.`);
+        return prev;
+      }
+      const nextLvl = curLvl + 1;
+      notify(
+        `Колония на «${found.planet.name}» улучшена до Ур.${nextLvl}/4! Добыча ускорена, склад расширен.`,
+      );
+      const nextGalaxy = prev.galaxy.map((sys) =>
+        sys.id === found.system.id
+          ? {
+              ...sys,
+              planets: sys.planets.map((pl) =>
+                pl.id === found.planet.id
+                  ? {
+                      ...pl,
+                      colonyLevel: nextLvl,
+                      storageCap: Math.round(pl.storageCap + 6),
+                    }
+                  : pl,
+              ),
+            }
+          : sys,
+      );
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        galaxy: nextGalaxy,
+      };
+    });
+  }, [notify]);
+
+  const handleRefuelAtColony = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const cap = getFuelTankCapacity(prev.tech.fuelTankLevel);
+      if (prev.shipEnergy >= cap - 0.5) return prev;
+      notify(`Топливный бак полностью заправлен на своей колонии (${cap}/${cap})!`);
+      return { ...prev, shipEnergy: cap };
+    });
+  }, [notify]);
+
+  const handleRefuelAtFaction = useCallback(
+    (factionId: SpaceFactionId) => {
+      const race = FACTION_CATALOG[factionId];
+      setSave((prev) => {
+        if (!prev) return prev;
+        const rel = prev.factionRelations[factionId] ?? 'neutral';
+        const cap = getFuelTankCapacity(prev.tech.fuelTankLevel);
+        const missing = Math.max(0, cap - prev.shipEnergy);
+        const price = getRefuelCost(missing, rel);
+        if (price === null) {
+          notify(`«${race.name}» отказывает в дозаправке во время войны!`);
+          return prev;
+        }
+        if (missing < 1) {
+          notify('Бак уже полон!');
+          return prev;
+        }
+        if (prev.money < price) {
+          notify(`Недостаточно Денег для дозаправки (нужно ${price} Д.).`);
+          return prev;
+        }
+        const nextMoney = prev.money - price;
+        notify(`Дозаправка у «${race.shortName}»: бак полон (${cap}/${cap}) за ${price} Д.!`);
+        return {
+          ...prev,
+          money: nextMoney,
+          credits: nextMoney,
+          shipEnergy: cap,
+        };
+      });
+    },
+    [notify],
+  );
+
+  // Захват планеты после уничтожения Главной Цитадели
+  const handleCapturePlanet = useCallback(() => {
+    spaceAudio.playVictory();
+    setSave((prev) => {
+      if (!prev) return prev;
+      const found = findPlanetInGalaxy(prev.galaxy, prev.currentPlanetId);
+      if (!found) return prev;
+      const pName = found.planet.name;
+      const resType = found.planet.resourceType;
+      const nextMoney = prev.money + 750;
+      const nextGalaxy = prev.galaxy.map((sys) => {
+        if (sys.id !== found.system.id) return sys;
+        const updatedPlanets = sys.planets.map((pl) =>
+          pl.id === found.planet.id
+            ? {
+                ...pl,
+                owner: 'player' as const,
+                conquered: true,
+                factionId: null,
+                colonyCount: Math.max(1, pl.colonyCount),
+                colonyLevel: Math.max(1, pl.colonyLevel || 1),
+                lastCollectAt: Date.now(),
+                pois: pl.pois.map((poi) =>
+                  poi.kind === 'enemy_base'
+                    ? { ...poi, kind: 'colony' as const, cleared: true, hp: 260, maxHp: 260, name: `Цитадель «${pl.name}»` }
+                    : poi,
+                ),
+              }
+            : pl,
+        );
+        const stillEnemy = updatedPlanets.some((pl) => pl.factionId !== null && pl.owner !== 'player');
+        return {
+          ...sys,
+          owner: stillEnemy ? sys.owner : ('player' as const),
+          factionId: stillEnemy ? sys.factionId : null,
+          planets: updatedPlanets,
+        };
+      });
+      const progressed = grantShipProgress(
+        {
+          ...prev,
+          money: nextMoney,
+          credits: nextMoney,
+          resources: addResources(prev.resources, { [resType]: 5 }),
+          galaxy: nextGalaxy,
+        },
+        240,
+        45,
+      );
+      notify(
+        `ПЛАНЕТА «${pName}» ЗАХВАЧЕНА! Цитадель перешла под контроль вашей империи (+750 Д., +5 ${RESOURCE_META[resType].shortName}, +240 XP, +45 очк. сборки)!`,
+        6500,
+      );
+      return progressed.nextSave;
+    });
+  }, [notify]);
+
+  const handleKillEnemyReward = useCallback(
+    (shipClass: EnemyShipClass, name: string, planetResource: ResourceType) => {
+      setSave((prev) => {
+        if (!prev) return prev;
+        if (shipClass === 'boss') {
+          const nextMoney = prev.money + 1150;
+          const progressed = grantShipProgress(
+            {
+              ...prev,
+              money: nextMoney,
+              credits: nextMoney,
+              resources: addResources(prev.resources, { [planetResource]: 6, purple: 3 }),
+            },
+            280,
+            55,
+          );
+          notify(
+            `БОСС-ФЛАГМАН «${name}» УНИЧТОЖЕН! (+1150 Д., +6 ${RESOURCE_META[planetResource].shortName}, +3 Квант, +55 очк. сборки)`,
+            6000,
+          );
+          return progressed.nextSave;
+        }
+        if (shipClass === 'cruiser') {
+          const nextMoney = prev.money + 420;
+          const progressed = grantShipProgress(
+            {
+              ...prev,
+              money: nextMoney,
+              credits: nextMoney,
+              resources: addResources(prev.resources, { [planetResource]: 3, blue: 1 }),
+            },
+            130,
+            25,
+          );
+          notify(
+            `Уничтожен крейсер «${name}»! (+420 Д., +3 ${RESOURCE_META[planetResource].shortName}, +25 очк. сборки)`,
+          );
+          return progressed.nextSave;
+        }
+        const nextMoney = prev.money + 190;
+        const progressed = grantShipProgress(
+          {
+            ...prev,
+            money: nextMoney,
+            credits: nextMoney,
+            resources: addResources(prev.resources, { [planetResource]: 1 }),
+          },
+          65,
+          10,
+        );
+        notify(`Сбит «${name}»! (+190 Д., +1 ${RESOURCE_META[planetResource].shortName})`);
+        return progressed.nextSave;
+      });
+    },
+    [notify],
+  );
+
+  // Дипломатия (действует сразу на всю расу во всех системах галактики)
   const handleTriggerRaceWar = useCallback(
     (factionId: SpaceFactionId) => {
       setSave((prev) => {
@@ -520,10 +900,7 @@ export default function App() {
         const race = FACTION_CATALOG[factionId];
         const nextRels = setFactionRelation(prev.factionRelations, factionId, 'war');
         const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
-        notify(
-          `Внимание! «${race.name}» объявила вам ВОЙНУ во всех своих системах!`,
-          6000,
-        );
+        notify(`Внимание! «${race.name}» объявила вам ВОЙНУ во всех своих системах!`, 6000);
         return { ...prev, factionRelations: nextRels, galaxy: nextGalaxy };
       });
     },
@@ -622,6 +999,16 @@ export default function App() {
     setSave((prev) =>
       prev ? { ...prev, shipHullHp: Math.max(0, hullHp), shipShield: Math.max(0, shield) } : prev,
     );
+  }, []);
+
+  const handleSyncFuel = useCallback((fuel: number) => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const cap = getFuelTankCapacity(prev.tech.fuelTankLevel);
+      const clamped = Math.max(0, Math.min(cap, fuel));
+      if (Math.abs(prev.shipEnergy - clamped) < 0.25) return prev;
+      return { ...prev, shipEnergy: clamped };
+    });
   }, []);
 
   const handleAddCargo = useCallback((item: Omit<CargoItem, 'id' | 'count'>) => {
@@ -723,7 +1110,7 @@ export default function App() {
         if (!prev) return prev;
         const sys = prev.galaxy.find((s) => s.id === systemId);
         if (!sys) return prev;
-        notify(`Варп-прыжок завершён: система «${sys.name}»!`);
+        notify(`Варп-прыжок завершён: система «${sys.name}» (−${energyCost} топл.)!`);
         return {
           ...prev,
           currentSystemId: sys.id,
@@ -764,7 +1151,7 @@ export default function App() {
   }, [save, currentPlanet]);
 
   // ============================================================================
-  // Dev-инструменты (обновлены по ТЗ)
+  // Dev-инструменты
   // ============================================================================
   const handleDevAddCredits = useCallback(() => {
     spaceAudio.playBuildStage();
@@ -793,10 +1180,10 @@ export default function App() {
     spaceAudio.playBuildStage();
     setSave((prev) => {
       if (!prev) return prev;
-      const nextDna = prev.stage2DnaReserve + 100;
+      const nextDna = prev.stage2DnaReserve + 500;
       return { ...prev, stage2DnaReserve: nextDna, dnaPoints: nextDna };
     });
-    notify('Dev: начислено +100 ДНК в запас (Этап 2).');
+    notify('Dev: начислено +500 ДНК в запас (50 ДНК = 1 Деньги).');
   }, [notify]);
 
   const handleDevResetAllWars = useCallback(() => {
@@ -808,12 +1195,6 @@ export default function App() {
       return { ...prev, factionRelations: nextRels, galaxy: nextGalaxy };
     });
     notify('Dev: все войны сброшены до нейтралитета со всеми расами!');
-  }, [notify]);
-
-  const handleDevCompleteSpaceport = useCallback(() => {
-    spaceAudio.playBuildStage();
-    setSave((prev) => (prev ? { ...prev, spaceportStage: 3 } : prev));
-    notify('Dev: космодром полностью построен (3/3)!');
   }, [notify]);
 
   const handleDevRaisePlanetT = useCallback(() => {
@@ -856,6 +1237,34 @@ export default function App() {
     });
   }, [notify]);
 
+  const handleDevSpawnBossWave = useCallback(() => {
+    spaceAudio.playLaser();
+    setSave((prev) => {
+      if (!prev) return prev;
+      const cur = findPlanetInGalaxy(prev.galaxy, prev.currentPlanetId);
+      const curHasHostileFaction =
+        cur?.planet.factionId && prev.factionRelations[cur.planet.factionId] === 'war';
+      if (curHasHostileFaction) {
+        return prev;
+      }
+      const zarkSys = prev.galaxy.find((s) => s.factionId === 'zark');
+      const zarkPlanet = zarkSys?.planets.find((p) => p.factionId === 'zark') ?? zarkSys?.planets[0];
+      if (!zarkSys || !zarkPlanet) return prev;
+      const nextRels = setFactionRelation(prev.factionRelations, 'zark', 'war');
+      const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
+      return {
+        ...prev,
+        factionRelations: nextRels,
+        galaxy: nextGalaxy,
+        currentSystemId: zarkSys.id,
+        currentPlanetId: zarkPlanet.id,
+      };
+    });
+    setMode('planet_flight');
+    setDevBossWaveTrigger((c) => c + 1);
+    notify('ВНИМАНИЕ! Зафиксирован варп-сигнал БОСС-ФЛАГМАНА с эскортом крейсеров!', 5500);
+  }, [notify]);
+
   const handleDevTestVictoryReturn = useCallback(() => {
     if (!save || !currentPlanet) return;
     const mockRes = createMockVictoryResult(save, currentPlanet);
@@ -874,7 +1283,7 @@ export default function App() {
     const fresh = createDefaultTestSave();
     saveSpaceSave(fresh);
     setSave(fresh);
-    setMode('spaceport');
+    setMode('planet_flight');
     notify('Создана новая космическая империя.');
   }, [notify]);
 
@@ -884,18 +1293,7 @@ export default function App() {
     <main className="relative w-full h-full overflow-hidden bg-[#0B141D]">
       {screen === 'title' ? (
         <>
-          <SpaceportScene
-            species={save.species}
-            appearance={save.appearance}
-            squad={save.squad}
-            shipConfig={save.shipConfig}
-            spaceportStage={3}
-            credits={save.money}
-            isTitleMode
-            onBuildNextStage={handleBuildNextStage}
-            onOpenShipBuilder={() => setMode('ship_builder')}
-            onLaunchToSpace={() => setMode('planet_flight')}
-          />
+          <TitleOrbitScene planet={currentPlanet} shipConfig={save.shipConfig} tech={save.tech} />
 
           <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-6 md:p-10 bg-gradient-to-b from-[#091522]/75 via-transparent to-[#091522]/85">
             <div className="flex flex-col items-center text-center pt-4 md:pt-8">
@@ -975,7 +1373,7 @@ export default function App() {
                   }`}
                 >
                   <Rocket className="w-5 h-5" />
-                  <span>Новая космическая империя (тестовый старт)</span>
+                  <span>Новая космическая империя</span>
                 </button>
               </div>
 
@@ -988,27 +1386,13 @@ export default function App() {
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
                 <span aria-hidden="true">·</span>
-                <span>WASD полёт/стрейф · Space ↑ / Z ↓ · Shift форсаж · Мышь 3D-прицел</span>
+                <span>WASD полёт · Space ↑ / Z ↓ · Shift форсаж · [R] ракеты · [H] режим HUD</span>
               </div>
             </div>
           </div>
         </>
       ) : (
         <>
-          {mode === 'spaceport' && (
-            <SpaceportScene
-              species={save.species}
-              appearance={save.appearance}
-              squad={save.squad}
-              shipConfig={save.shipConfig}
-              spaceportStage={save.spaceportStage}
-              credits={save.money}
-              onBuildNextStage={handleBuildNextStage}
-              onOpenShipBuilder={() => setMode('ship_builder')}
-              onLaunchToSpace={() => setMode('planet_flight')}
-            />
-          )}
-
           {mode === 'ship_builder' && (
             <ShipBuilder
               species={save.species}
@@ -1030,8 +1414,11 @@ export default function App() {
               onBuyConsumable={handleBuyConsumable}
               onUpgradeLaser={handleUpgradeLaser}
               onUpgradeBooster={handleUpgradeBooster}
+              onUpgradeFuelTank={handleUpgradeFuelTank}
+              onUpgradeMissile={handleUpgradeMissile}
+              onUpgradeThermoGun={handleUpgradeThermoGun}
+              onUpgradeAtmoGun={handleUpgradeAtmoGun}
               onOpenDnaConverter={() => setShowDnaModal(true)}
-              onBackToSpaceport={() => setMode('spaceport')}
               onLaunchToSpace={() => setMode('planet_flight')}
             />
           )}
@@ -1045,28 +1432,37 @@ export default function App() {
               shipHullHp={save.shipHullHp}
               shipShield={save.shipShield}
               shipEnergy={save.shipEnergy}
+              maxFuel={maxFuel}
               cargo={save.cargo}
               inventory={save.inventory}
               tech={save.tech}
               factionRelations={save.factionRelations}
+              hudVisibility={hudVisibility}
               onUpdatePlanet={handleUpdateCurrentPlanet}
               onAddCargo={handleAddCargo}
               onConsumeCargo={handleConsumeCargo}
               onAddMoney={handleAddMoney}
               onAddResource={handleAddResource}
               onSpendEnergy={handleSpendEnergy}
-              onConsumeTerraCharge={handleConsumeTerraCharge}
+              onSyncFuel={handleSyncFuel}
+              onConsumeBeamSeconds={handleConsumeBeamSeconds}
+              onConsumeMissile={handleConsumeMissile}
               onConsumeColonyKit={handleConsumeColonyKit}
               onAddRelic={handleAddRelic}
               onGrantShipXp={handleGrantShipXp}
               onSyncShipVitals={handleSyncShipVitals}
               onTriggerRaceWar={handleTriggerRaceWar}
               onHarvestPlanet={handleHarvestCurrentPlanet}
+              onUpgradeColony={handleUpgradeColony}
+              onRefuelAtColony={handleRefuelAtColony}
+              onCapturePlanet={handleCapturePlanet}
+              onKillEnemyReward={handleKillEnemyReward}
               onOpenDiplomacy={(fid) => setDiplomacyFactionId(fid ?? currentSystem?.factionId ?? null)}
               onOpenShop={() => setShowShopModal(true)}
               onOpenGalaxy={() => setMode('galaxy')}
               onTriggerStage2Landing={handleTriggerStage2Landing}
               onNotify={notify}
+              devBossWaveTrigger={devBossWaveTrigger}
             />
           )}
 
@@ -1078,6 +1474,8 @@ export default function App() {
               shipConfig={save.shipConfig}
               shipStats={shipStats}
               shipEnergy={save.shipEnergy}
+              maxFuel={maxFuel}
+              tech={save.tech}
               factionRelations={save.factionRelations}
               onWarpToSystem={handleWarpToSystem}
               onDescendToPlanet={handleDescendToPlanet}
@@ -1091,10 +1489,14 @@ export default function App() {
             mode={mode}
             shipStats={shipStats}
             paused={paused}
+            hudVisibility={hudVisibility}
+            isFullscreen={isFullscreen}
             toast={toast}
             missionResult={missionResultModal}
             onChangeMode={setMode}
             onTogglePause={() => setPaused((p) => !p)}
+            onCycleHudVisibility={cycleHudVisibility}
+            onToggleFullscreen={toggleFullscreen}
             onCloseMissionResult={() => setMissionResultModal(null)}
             onOpenDnaConverter={() => setShowDnaModal(true)}
             onOpenDiplomacy={() =>
@@ -1107,13 +1509,13 @@ export default function App() {
             onDevAddAllResources={handleDevAddAllResources}
             onDevAddDnaReserve={handleDevAddDnaReserve}
             onDevResetAllWars={handleDevResetAllWars}
-            onDevCompleteSpaceport={handleDevCompleteSpaceport}
             onDevRaisePlanetT={handleDevRaisePlanetT}
             onDevUpgradeShip={handleDevUpgradeShip}
+            onDevSpawnBossWave={handleDevSpawnBossWave}
             onDevTestVictoryReturn={handleDevTestVictoryReturn}
           />
 
-          {/* Модалка обмена ДНК (1 ДНК = 50 Денег) */}
+          {/* Модалка обмена ДНК (строго 50 ДНК = 1 Деньги) */}
           {showDnaModal && (
             <DnaConverterModal
               dnaReserve={save.stage2DnaReserve}
@@ -1123,7 +1525,7 @@ export default function App() {
             />
           )}
 
-          {/* Модалка дипломатии с 6 расами */}
+          {/* Модалка дипломатии с 6 расами + дозаправка */}
           {diplomacyFactionId !== undefined && (
             <DiplomacyModal
               initialFactionId={diplomacyFactionId}
@@ -1131,17 +1533,20 @@ export default function App() {
               factionRelations={save.factionRelations}
               money={save.money}
               resources={save.resources}
+              fuelCurrent={save.shipEnergy}
+              fuelMax={maxFuel}
               needsRepair={save.shipHullHp < shipStats.shield || save.shipShield < shipStats.shield}
               onMakeAlliance={handleMakeAlliance}
               onPayTruce={handlePayTruce}
               onDeclareWar={handleTriggerRaceWar}
               onSellResource={handleSellResource}
               onFreeRepair={handleFreeRepair}
+              onRefuelAtFaction={handleRefuelAtFaction}
               onClose={() => setDiplomacyFactionId(undefined)}
             />
           )}
 
-          {/* Модалка магазина «Снаряжение и Строения» (доступна прямо с орбиты и станции) */}
+          {/* Модалка магазина «Снаряжение и Строения» */}
           {showShopModal && (
             <div
               className="fixed inset-0 z-50 bg-[#050C12]/80 flex items-center justify-center p-4"
@@ -1156,7 +1561,7 @@ export default function App() {
                       Снаряжение и Строения
                     </h2>
                     <p className="text-[11px] text-[#8DAAC0]">
-                      Расходники, наборы колоний, лазеры и ускорители форсажа
+                      Топливные баки, ракеты, Термо/Атмо-пушки, лазеры, форсаж и расходники
                     </p>
                   </div>
                   <button
@@ -1177,6 +1582,10 @@ export default function App() {
                     onBuyConsumable={handleBuyConsumable}
                     onUpgradeLaser={handleUpgradeLaser}
                     onUpgradeBooster={handleUpgradeBooster}
+                    onUpgradeFuelTank={handleUpgradeFuelTank}
+                    onUpgradeMissile={handleUpgradeMissile}
+                    onUpgradeThermoGun={handleUpgradeThermoGun}
+                    onUpgradeAtmoGun={handleUpgradeAtmoGun}
                   />
                 </div>
               </div>

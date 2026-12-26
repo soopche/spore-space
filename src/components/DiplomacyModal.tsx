@@ -7,6 +7,7 @@ import {
   Coins,
   X,
   Radio,
+  Fuel,
 } from 'lucide-react';
 import { StarSystemData } from '../core/spaceContract';
 import {
@@ -16,6 +17,7 @@ import {
   ResourceBag,
   ResourceType,
   canAffordCost,
+  getRefuelCost,
 } from '../core/spaceEconomy';
 import {
   FACTION_CATALOG,
@@ -35,12 +37,15 @@ interface DiplomacyModalProps {
   factionRelations: FactionRelationsMap;
   money: number;
   resources: ResourceBag;
+  fuelCurrent: number;
+  fuelMax: number;
   needsRepair: boolean;
   onMakeAlliance: (factionId: SpaceFactionId) => void;
   onPayTruce: (factionId: SpaceFactionId) => void;
   onDeclareWar: (factionId: SpaceFactionId) => void;
   onSellResource: (factionId: SpaceFactionId, resourceType: ResourceType, amount: number) => void;
   onFreeRepair: (factionId: SpaceFactionId) => void;
+  onRefuelAtFaction: (factionId: SpaceFactionId) => void;
   onClose: () => void;
 }
 
@@ -93,12 +98,15 @@ export const DiplomacyModal: React.FC<DiplomacyModalProps> = ({
   factionRelations,
   money,
   resources,
+  fuelCurrent,
+  fuelMax,
   needsRepair,
   onMakeAlliance,
   onPayTruce,
   onDeclareWar,
   onSellResource,
   onFreeRepair,
+  onRefuelAtFaction,
   onClose,
 }) => {
   const [selectedId, setSelectedId] = useState<SpaceFactionId>(
@@ -113,6 +121,8 @@ export const DiplomacyModal: React.FC<DiplomacyModalProps> = ({
 
   const canAffordAlliance = canAffordCost(money, resources, race.allianceCost);
   const canAffordTruce = canAffordCost(money, resources, race.truceCost);
+  const missingFuel = Math.max(0, Math.ceil(fuelMax - fuelCurrent));
+  const refuelCost = getRefuelCost(missingFuel, relation);
 
   return (
     <div
@@ -345,6 +355,35 @@ export const DiplomacyModal: React.FC<DiplomacyModalProps> = ({
                       <span>Разорвать союз (Война)</span>
                     </button>
                   </div>
+                </div>
+              )}
+              {/* Орбитальная дозаправка у нейтральных и союзных рас */}
+              {relation !== 'war' && refuelCost !== null && (
+                <div className="rounded-xl bg-[#112331] border border-[#48BFE3]/45 p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 text-xs font-display font-bold text-[#7CE2FF]">
+                      <Fuel className="w-4 h-4" />
+                      <span>Орбитальная заправка ({relation === 'allied' ? 'тариф союзника' : 'тариф нейтралов'})</span>
+                    </div>
+                    <div className="text-[11px] text-[#8DAAC0] hud-num">
+                      Бак: <strong className="text-[#EAF4FA]">{Math.round(fuelCurrent)} / {fuelMax}</strong>
+                      {missingFuel > 0 ? ` · Долить +${missingFuel} ед.` : ' · Бак полный'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="diplomacy-refuel-btn"
+                    disabled={missingFuel <= 0 || money < refuelCost}
+                    onClick={() => {
+                      spaceAudio.playBuildStage();
+                      onRefuelAtFaction(selectedId);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-[#48BFE3] hover:bg-[#66CEEE] disabled:bg-[#223442] disabled:text-[#6E889B] text-[#091520] font-display font-bold text-xs whitespace-nowrap cursor-pointer"
+                  >
+                    {missingFuel <= 0
+                      ? 'Бак полный'
+                      : `Дозаправиться до полного (${refuelCost} Д.)`}
+                  </button>
                 </div>
               )}
             </div>

@@ -26,7 +26,7 @@ import {
   calculateSystemDistance,
   calculateWarpEnergyCost,
 } from '../core/galaxyGenerator';
-import { RESOURCE_META } from '../core/spaceEconomy';
+import { RESOURCE_META, ShipTechLevels, getFuelTankCapacity } from '../core/spaceEconomy';
 import {
   FACTION_CATALOG,
   FactionRelationsMap,
@@ -52,6 +52,8 @@ interface GalaxySceneProps {
   shipConfig: ShipConfig;
   shipStats: ShipComputedStats;
   shipEnergy: number;
+  maxFuel?: number;
+  tech?: ShipTechLevels;
   factionRelations: FactionRelationsMap;
   onWarpToSystem: (systemId: string, energyCost: number) => void;
   onDescendToPlanet: (systemId: string, planetId: string) => void;
@@ -68,12 +70,15 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
   shipConfig,
   shipStats,
   shipEnergy,
+  maxFuel,
+  tech,
   factionRelations,
   onWarpToSystem,
   onDescendToPlanet,
   onOpenDiplomacy,
   onNotify,
 }) => {
+  const effectiveMaxFuel = maxFuel ?? getFuelTankCapacity(tech?.fuelTankLevel ?? 1);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [subView, setSubView] = useState<MapSubView>('galaxy');
   const [selectedSystemId, setSelectedSystemId] = useState<string>(currentSystemId);
@@ -278,7 +283,7 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
       sceneBundleRef.current.systemPlanetNodes.push({ mesh: pPivot, data: pl });
     }
 
-    const ship = buildSpaceshipMesh(shipConfig);
+    const ship = buildSpaceshipMesh(shipConfig, tech);
     ship.scale.setScalar(0.58);
     ship.position.set(4.6, 2.2, 6.2);
     ship.rotation.y = -0.6;
@@ -585,7 +590,9 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
       return;
     }
     if (!enoughEnergy) {
-      onNotify(`Недостаточно энергии (${Math.round(shipEnergy)}/${energyCost})! Подождите подзарядки.`);
+      onNotify(
+        `Недостаточно топлива (${Math.round(shipEnergy)}/${energyCost})! Дозаправьтесь на своей колонии (бесплатно) или у расы [T].`,
+      );
       return;
     }
     spaceAudio.playWarp();
@@ -623,8 +630,8 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                 <div className="font-display font-bold text-sm text-[#EAF4FA]">
                   Звёздная карта · {galaxy.length} систем · 6 рас
                 </div>
-                <div className="text-[11px] text-[#8DAAC0]">
-                  Дальность варпа: {shipStats.warpRange} пк · Энергия: {Math.round(shipEnergy)}
+                <div className="text-[11px] text-[#8DAAC0] hud-num">
+                  Варп: {shipStats.warpRange} пк · Топливо: {Math.round(shipEnergy)}/{effectiveMaxFuel}
                 </div>
               </div>
             </div>
@@ -795,14 +802,16 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                 </div>
               </div>
               <div className="bg-[#12202C] rounded-xl p-2.5">
-                <div className="text-[#7E9CB2] text-[11px]">Расход энергии</div>
+                <div className="text-[#7E9CB2] text-[11px]">Расход топлива</div>
                 <div
                   className={`hud-num font-bold text-sm mt-0.5 flex items-center gap-1 ${
-                    enoughEnergy ? 'text-[#F5C242]' : 'text-[#E87A30]'
+                    enoughEnergy ? 'text-[#F5C242]' : 'text-[#FF595E]'
                   }`}
                 >
                   <Zap className="w-3.5 h-3.5" />
-                  <span>{energyCost}</span>
+                  <span>
+                    {energyCost} / {Math.round(shipEnergy)}
+                  </span>
                 </div>
               </div>
             </div>
@@ -868,6 +877,12 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
               </div>
             )}
 
+            {withinRange && !enoughEnergy && selectedSystem.id !== currentSystem.id && (
+              <div className="text-[11px] text-[#FF8D8E] bg-[#2C171B] border border-[#FF595E]/40 rounded-xl px-3 py-2">
+                Не хватает топлива ({Math.round(shipEnergy)}/{energyCost}). Дозаправьтесь на колонии или улучшите топливный бак!
+              </div>
+            )}
+
             <button
               type="button"
               data-testid="galaxy-jump-btn"
@@ -888,7 +903,7 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  <span>Прыжок ({energyCost} эн.)</span>
+                  <span>Прыжок ({energyCost} топл.)</span>
                 </>
               )}
             </button>

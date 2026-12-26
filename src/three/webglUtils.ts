@@ -236,13 +236,15 @@ export function createStarfieldPoints(
 export function disposeObject3D(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) {
+    if (mesh.geometry && !mesh.geometry.userData?.shared) {
       mesh.geometry.dispose();
     }
     const mat = mesh.material;
     if (Array.isArray(mat)) {
-      mat.forEach((m) => m.dispose());
-    } else if (mat) {
+      mat.forEach((m) => {
+        if (m && !m.userData?.shared) m.dispose();
+      });
+    } else if (mat && !mat.userData?.shared) {
       mat.dispose();
     }
   });

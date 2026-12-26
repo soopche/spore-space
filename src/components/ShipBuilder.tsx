@@ -10,7 +10,6 @@ import {
   Package,
   Palette,
   RotateCcw,
-  ArrowLeft,
   Sliders,
   AlertTriangle,
   Sparkles,
@@ -25,7 +24,10 @@ import {
   SHIP_ACCESSORIES,
   SHIP_COCKPITS,
   SHIP_ENGINES,
+  SHIP_FUEL_TANKS,
   SHIP_HULLS,
+  SHIP_MISSILE_PODS,
+  SHIP_TERRAFORM_GUNS,
   SHIP_WINGS,
   SHIP_WEAPONS,
   ShipConfig,
@@ -43,9 +45,12 @@ import {
   RESOURCE_META,
   RESOURCE_TYPES,
   ResourceBag,
+  ShipModuleCategory,
   ShipTechLevels,
+  ShopConsumableId,
   SpaceInventory,
   canAffordCost,
+  getFuelTankCapacity,
   getShipModuleUnlockCost,
   makeModuleUnlockKey,
 } from '../core/spaceEconomy';
@@ -75,15 +80,15 @@ interface ShipBuilderProps {
   tech: ShipTechLevels;
   unlockedModules: string[];
   onChangeShipConfig: (next: ShipConfig) => void;
-  onUnlockModule: (
-    category: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory',
-    option: ShipModuleOption,
-  ) => boolean;
-  onBuyConsumable: (id: 'terra_pack' | 'colony_kit') => void;
+  onUnlockModule: (category: ShipModuleCategory, option: ShipModuleOption) => boolean;
+  onBuyConsumable: (id: ShopConsumableId) => void;
   onUpgradeLaser: () => void;
   onUpgradeBooster: () => void;
+  onUpgradeFuelTank: () => void;
+  onUpgradeMissile: () => void;
+  onUpgradeThermoGun: () => void;
+  onUpgradeAtmoGun: () => void;
   onOpenDnaConverter: () => void;
-  onBackToSpaceport: () => void;
   onLaunchToSpace: () => void;
 }
 
@@ -94,6 +99,7 @@ type BuilderCategory =
   | 'engine'
   | 'weapon'
   | 'accessory'
+  | 'modules'
   | 'paint'
   | 'equipment';
 
@@ -142,8 +148,11 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   onBuyConsumable,
   onUpgradeLaser,
   onUpgradeBooster,
+  onUpgradeFuelTank,
+  onUpgradeMissile,
+  onUpgradeThermoGun,
+  onUpgradeAtmoGun,
   onOpenDnaConverter,
-  onBackToSpaceport,
   onLaunchToSpace,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -296,7 +305,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     scene.add(shipHolder);
     shipHolderRef.current = shipHolder;
 
-    const initialShip = buildSpaceshipMesh(shipConfig);
+    const initialShip = buildSpaceshipMesh(shipConfig, tech);
     shipHolder.add(initialShip);
     shipMeshRef.current = initialShip;
 
@@ -341,10 +350,10 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       holder.remove(shipMeshRef.current);
       disposeObject3D(shipMeshRef.current);
     }
-    const nextShip = buildSpaceshipMesh(shipConfig);
+    const nextShip = buildSpaceshipMesh(shipConfig, tech);
     holder.add(nextShip);
     shipMeshRef.current = nextShip;
-  }, [shipConfig]);
+  }, [shipConfig, tech]);
 
   const activeCategoryMeta: {
     catKey: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory';
@@ -427,6 +436,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     { id: 'wings', label: 'Крылья' },
     { id: 'engine', label: 'Двигатели' },
     { id: 'weapon', label: 'Оружие' },
+    { id: 'modules', label: 'Баки·Ракеты' },
     { id: 'accessory', label: 'Обвес' },
     { id: 'paint', label: 'Окраска' },
     { id: 'equipment', label: 'Снаряж.' },
@@ -505,7 +515,11 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
         <div className="flex items-center justify-between border-b border-[#48BFE3]/25 pb-2">
           <div>
             <h2 className="font-display font-bold text-base text-[#EAF4FA] leading-tight">
-              {category === 'equipment' ? 'Снаряжение и Модули' : 'Детали корабля'}
+              {category === 'equipment'
+                ? 'Снаряжение и Модули'
+                : category === 'modules'
+                  ? 'Баки, Ракеты и Пушки'
+                  : 'Детали корабля'}
             </h2>
             <p className="text-[11px] text-[#8FAEC4]">
               Флагман «{species}» · вращайте 3D-модель
@@ -522,8 +536,8 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           </button>
         </div>
 
-        {/* 8 вкладок (4x2) */}
-        <div className="grid grid-cols-4 gap-1">
+        {/* 9 вкладок (3x3) */}
+        <div className="grid grid-cols-3 gap-1">
           {tabs.map((tab) => {
             const active = category === tab.id;
             return (
@@ -539,7 +553,9 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                   active
                     ? tab.id === 'equipment'
                       ? 'bg-[#E87A30] text-white'
-                      : 'bg-[#F5C242] text-[#111E28]'
+                      : tab.id === 'modules'
+                        ? 'bg-[#48BFE3] text-[#0B1722]'
+                        : 'bg-[#F5C242] text-[#111E28]'
                     : 'bg-[#192A38] text-[#B8D0E0] hover:bg-[#22384A]'
                 }`}
               >
@@ -611,7 +627,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           </div>
         )}
 
-        {/* Список деталей / окраски / магазина снаряжения */}
+        {/* Список деталей / Баков-Ракет-Пушек / окраски / магазина снаряжения */}
         <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
           {category === 'equipment' ? (
             <EquipmentShopPanel
@@ -623,7 +639,159 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
               onBuyConsumable={onBuyConsumable}
               onUpgradeLaser={onUpgradeLaser}
               onUpgradeBooster={onUpgradeBooster}
+              onUpgradeFuelTank={onUpgradeFuelTank}
+              onUpgradeMissile={onUpgradeMissile}
+              onUpgradeThermoGun={onUpgradeThermoGun}
+              onUpgradeAtmoGun={onUpgradeAtmoGun}
             />
+          ) : category === 'modules' ? (
+            <div className="space-y-3" data-testid="builder-special-modules">
+              {(
+                [
+                  {
+                    sectionTitle: 'ТОПЛИВНЫЕ БАКИ (БАКИ)',
+                    accent: '#48BFE3',
+                    catKey: 'fuelTank' as const,
+                    idKey: 'fuelTankId' as const,
+                    items: SHIP_FUEL_TANKS,
+                  },
+                  {
+                    sectionTitle: 'РАКЕТНЫЕ ПОДЫ (РАКЕТЫ [8])',
+                    accent: '#E87A30',
+                    catKey: 'missilePod' as const,
+                    idKey: 'missilePodId' as const,
+                    items: SHIP_MISSILE_PODS,
+                  },
+                  {
+                    sectionTitle: 'ТЕРРАФОРМ-ПУШКИ (ПУШКИ)',
+                    accent: '#54B878',
+                    catKey: 'terraformGun' as const,
+                    idKey: 'terraformGunId' as const,
+                    items: SHIP_TERRAFORM_GUNS,
+                  },
+                ] as const
+              ).map((sec) => {
+                const selectedId = shipConfig[sec.idKey] ?? 0;
+                return (
+                  <div key={sec.catKey} className="space-y-1.5">
+                    <div
+                      className="text-[10px] font-display font-extrabold tracking-wider uppercase px-1"
+                      style={{ color: sec.accent }}
+                    >
+                      {sec.sectionTitle}
+                    </div>
+                    {sec.items.map((opt) => {
+                      const selected = selectedId === opt.id;
+                      const unlockCost = getShipModuleUnlockCost(sec.catKey, opt);
+                      const unlockKey = makeModuleUnlockKey(sec.catKey, opt.id);
+                      const isUnlocked =
+                        !unlockCost || selected || unlockedModules.includes(unlockKey);
+                      const canUnlock = unlockCost
+                        ? canAffordCost(money, resources, unlockCost)
+                        : true;
+
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            if (!isUnlocked) {
+                              const ok = onUnlockModule(sec.catKey, opt);
+                              if (ok) {
+                                spaceAudio.playVictory();
+                                onChangeShipConfig({
+                                  ...shipConfig,
+                                  [sec.idKey]: opt.id,
+                                });
+                              }
+                              return;
+                            }
+                            spaceAudio.playClick();
+                            onChangeShipConfig({
+                              ...shipConfig,
+                              [sec.idKey]: opt.id,
+                            });
+                          }}
+                          className={`w-full text-left p-2 rounded-xl border transition-all cursor-pointer ${
+                            selected
+                              ? 'bg-[#213B4F] border-[#F5C242] shadow-md'
+                              : isUnlocked
+                                ? 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/65'
+                                : 'bg-[#111C27] border-[#E87A30]/35 hover:border-[#F5C242]/75'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`text-[9px] font-display font-bold px-1.5 py-0.5 rounded border shrink-0 ${tierStyle(opt.tier)}`}
+                              >
+                                Т{opt.tier}
+                              </span>
+                              {!isUnlocked && <Lock className="w-3 h-3 text-[#F5C242] shrink-0" />}
+                              <span className="font-display font-semibold text-xs text-[#EAF4FA] truncate">
+                                {opt.name}
+                              </span>
+                            </div>
+                            <span
+                              className={`hud-num text-[11px] font-bold shrink-0 ${
+                                selected ? 'text-[#F5C242]' : 'text-[#8ECAE6]'
+                              }`}
+                            >
+                              {opt.baseCost} очк.
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-[#90ACC0] mt-0.5 leading-snug">{opt.desc}</p>
+
+                          {!isUnlocked && unlockCost && (
+                            <div className="mt-1.5 pt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-1">
+                              <div className="flex flex-wrap gap-1">
+                                <span
+                                  className={`hud-num text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                    money >= unlockCost.money
+                                      ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
+                                      : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
+                                  }`}
+                                >
+                                  {unlockCost.money} Д.
+                                </span>
+                                {RESOURCE_TYPES.map((rk) => {
+                                  const req = unlockCost.resources[rk] || 0;
+                                  if (req <= 0) return null;
+                                  const rMeta = RESOURCE_META[rk];
+                                  const enough = (resources[rk] || 0) >= req;
+                                  return (
+                                    <span
+                                      key={rk}
+                                      className="hud-num text-[10px] font-semibold px-1.5 py-0.5 rounded border"
+                                      style={{
+                                        backgroundColor: enough
+                                          ? rMeta.bgColor
+                                          : 'rgba(120, 32, 32, 0.35)',
+                                        borderColor: enough ? `${rMeta.color}88` : '#F05D5E',
+                                        color: enough ? rMeta.color : '#FF9496',
+                                      }}
+                                    >
+                                      {rMeta.shortName} {req}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                              <span
+                                className={`text-[10px] font-display font-bold ${
+                                  canUnlock ? 'text-[#54B878]' : 'text-[#FF8D8E]'
+                                }`}
+                              >
+                                {canUnlock ? 'Открыть' : 'Нужны ресурсы'}
+                              </span>
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
           ) : activeCategoryMeta ? (
             activeCategoryMeta.items.map((opt) => {
               const selected = shipConfig[activeCategoryMeta.idKey] === opt.id;
@@ -933,6 +1101,28 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           })}
         </div>
 
+        {/* Сводка спецмодулей: Запас топлива, Ракеты [4]/[R] и Терраформ-пушки */}
+        <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/25 p-2.5 grid grid-cols-3 gap-1.5 text-center">
+          <div>
+            <div className="text-[9px] text-[#7E9DB3] uppercase">Бак Ур.{tech.fuelTankLevel}</div>
+            <div className="hud-num text-xs font-bold text-[#48BFE3]">
+              {getFuelTankCapacity(tech.fuelTankLevel)} ед.
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] text-[#7E9DB3] uppercase">Ракеты [4]</div>
+            <div className="hud-num text-xs font-bold text-[#E87A30]">
+              {inventory.missilesCount} шт
+            </div>
+          </div>
+          <div>
+            <div className="text-[9px] text-[#7E9DB3] uppercase">Т/А пушки</div>
+            <div className="hud-num text-xs font-bold text-[#54B878]">
+              Ур.{tech.thermoGunLevel}/{tech.atmoGunLevel}
+            </div>
+          </div>
+        </div>
+
         <div className="border-t border-[#48BFE3]/25 pt-2 text-[10px] text-[#83A2B8] space-y-0.5 leading-snug">
           <div className="text-[#C4DCEB] font-semibold">
             Капитан Ур.{heroLevel} (из Этапа 2) · Десант до {captainBonuses.maxSquadSize}
@@ -944,20 +1134,9 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
         </div>
       </aside>
 
-      {/* Нижняя панель действий ангара */}
+      {/* Нижняя панель действий ангара (без возврата на космодром) */}
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-20 flex justify-center px-4">
         <div className="pointer-events-auto hud-panel rounded-2xl px-4 py-2.5 flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              spaceAudio.playClick();
-              onBackToSpaceport();
-            }}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#192B3A] hover:bg-[#22394D] text-sm font-medium text-[#CFE2F0] whitespace-nowrap cursor-pointer"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>На космодром</span>
-          </button>
           <button
             type="button"
             disabled={isOverBudget}

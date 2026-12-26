@@ -4,15 +4,18 @@ import {
   ShipConfig,
   normalizeShipConfig,
 } from '../core/spaceContract';
+import type { ShipTechLevels } from '../core/spaceEconomy';
 
 /**
  * Создаёт процедурную 3D-модель космического корабля в округлом стиле Spore
- * с поддержкой всех разновидностей деталей (6 корпусов, 6 кабин, 7 крыльев,
- * 6 двигателей, 6 орудий, 6 модулей обвеса) и индивидуального масштаба (0.7x .. 1.8x)
- * с автоматической подгонкой точек крепления.
+ * с поддержкой всех разновидностей деталей, индивидуального масштаба (0.7x .. 1.8x)
+ * и синхронизацией визуальных баков, ракетных подов и термо/атмо-пушек с tech.
  * Перед корабля направлен по оси +Z.
  */
-export function buildSpaceshipMesh(rawConfig: ShipConfig): THREE.Group {
+export function buildSpaceshipMesh(
+  rawConfig: ShipConfig,
+  tech?: Partial<ShipTechLevels>,
+): THREE.Group {
   const config = normalizeShipConfig(rawConfig);
   const { scales } = config;
   const ship = new THREE.Group();
@@ -728,6 +731,148 @@ export function buildSpaceshipMesh(rawConfig: ShipConfig): THREE.Group {
     ship.add(accGroup);
   }
 
+  // ==========================================================================
+  // 7. СПЕЦМОДУЛИ (Панель 4): ТОПЛИВНЫЕ БАКИ, РАКЕТНЫЕ ПОДЫ, ТЕРМО/АТМО-ПУШКИ
+  // Синхронизируются и с Редактором, и с купленными уровнями tech!
+  // ==========================================================================
+  const fuelTankTier = Math.max(
+    config.fuelTankId ?? 0,
+    Math.max(0, Math.min(3, (tech?.fuelTankLevel ?? 1) - 1)),
+  );
+  const missileTier = Math.max(
+    config.missilePodId ?? 0,
+    Math.max(0, Math.min(3, (tech?.missileLevel ?? 1) - 1)),
+  );
+  const thermoLvl = Math.max(0, Math.min(4, tech?.thermoGunLevel ?? 0));
+  const atmoLvl = Math.max(0, Math.min(4, tech?.atmoGunLevel ?? 0));
+  const terraformTier = Math.max(config.terraformGunId ?? 0, thermoLvl > 0 || atmoLvl > 0 ? 1 : 0);
+
+  // 7a. Топливные баки (светящиеся циановые/квантовые баллоны по бокам корпуса — Панель 4)
+  const fuelGlassMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(fuelTankTier >= 3 ? '#B57BFF' : fuelTankTier === 2 ? '#38BDF8' : '#48D1F5'),
+    emissive: new THREE.Color(fuelTankTier >= 3 ? '#7E3AF2' : '#1A9BC4'),
+    emissiveIntensity: 0.72 + fuelTankTier * 0.08,
+    roughness: 0.2,
+    metalness: 0.35,
+  });
+  const tankRadius = (0.21 + fuelTankTier * 0.04) * sHull;
+  const tankLen = (0.72 + fuelTankTier * 0.2) * sHull;
+  for (const side of [-1, 1]) {
+    const tankX = side * (hullHalfWidth * 0.72 + 0.16 * sHull);
+    const tankY = hullTopY * 0.72;
+    const tankZ = -0.52 * sHull;
+    const tankBody = new THREE.Mesh(
+      new THREE.CapsuleGeometry(tankRadius, tankLen, 8, 12),
+      fuelGlassMat,
+    );
+    tankBody.rotation.x = Math.PI / 2;
+    tankBody.position.set(tankX, tankY, tankZ);
+    ship.add(tankBody);
+
+    for (const ringZ of [-tankLen * 0.36, tankLen * 0.36]) {
+      const capRing = new THREE.Mesh(
+        new THREE.TorusGeometry(tankRadius * 1.08, 0.04 * sHull, 8, 14),
+        darkTrimMat,
+      );
+      capRing.position.set(tankX, tankY, tankZ + ringZ);
+      ship.add(capRing);
+    }
+
+    if (fuelTankTier >= 2) {
+      const subTank = new THREE.Mesh(
+        new THREE.CapsuleGeometry(tankRadius * 0.62, tankLen * 0.82, 6, 10),
+        fuelGlassMat,
+      );
+      subTank.rotation.x = Math.PI / 2;
+      subTank.position.set(tankX + side * tankRadius * 1.15, tankY - tankRadius * 0.35, tankZ - 0.05);
+      ship.add(subTank);
+    }
+  }
+
+  // 7b. Подкрыльевые ракетные поды (растут по уровню tech.missileLevel 1..4!)
+  const missileBodyMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#E6F0F8'),
+    roughness: 0.32,
+    metalness: 0.45,
+  });
+  const missileTipMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(missileTier >= 3 ? '#B57BFF' : '#EF4444'),
+    emissive: new THREE.Color(missileTier >= 3 ? '#7E3AF2' : '#B91C1C'),
+    emissiveIntensity: 0.65,
+    roughness: 0.3,
+  });
+  const missilesPerWing = missileTier === 0 ? 1 : missileTier >= 3 ? 3 : 2;
+  for (const side of [-1, 1]) {
+    for (let m = 0; m < missilesPerWing; m++) {
+      const mx = side * (wingAttachX + (0.48 + m * 0.36) * scales.wings);
+      const my = -0.28 * sHull - (m === 1 ? 0.04 : 0);
+      const mz = 0.08 * sHull - m * 0.1;
+
+      const pylon = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.2, 0.32), darkTrimMat);
+      pylon.position.set(mx, my + 0.12, mz);
+      const tube = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.08 + missileTier * 0.008, 0.088 + missileTier * 0.008, 0.78 + missileTier * 0.08, 10),
+        missileBodyMat,
+      );
+      tube.rotation.x = Math.PI / 2;
+      tube.position.set(mx, my, mz);
+      const noseCone = new THREE.Mesh(new THREE.ConeGeometry(0.088 + missileTier * 0.008, 0.26, 10), missileTipMat);
+      noseCone.rotation.x = Math.PI / 2;
+      noseCone.position.set(mx, my, mz + 0.52 + missileTier * 0.04);
+      ship.add(pylon, tube, noseCone);
+    }
+  }
+
+  // 7c. Носовые пушки: слева — Термо-пушка (оранжевый/голубой), справа — Атмо-пушка (зелёный/фиолетовый)
+  const leftLevel = Math.max(thermoLvl, terraformTier);
+  const rightLevel = Math.max(atmoLvl, terraformTier);
+  const leftGlowMat = new THREE.MeshBasicMaterial({
+    color: thermoLvl > 0 ? '#FF7D45' : '#F5C242',
+  });
+  const rightGlowMat = new THREE.MeshBasicMaterial({
+    color: atmoLvl > 0 ? '#54B878' : '#48BFE3',
+  });
+
+  for (const side of [-1, 1]) {
+    const isThermoSide = side === -1;
+    const gunLvl = isThermoSide ? leftLevel : rightLevel;
+    const gunPurchased = isThermoSide ? thermoLvl > 0 : atmoLvl > 0;
+    const barrelLen = (0.68 + gunLvl * 0.18) * sHull;
+    const gx = side * (0.34 * sHull);
+    const gy = -0.18 * sHull;
+    const gz = hullFrontZ * 0.84;
+
+    const barrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.072 + gunLvl * 0.008, 0.098 + gunLvl * 0.008, barrelLen, 10),
+      darkTrimMat,
+    );
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(gx, gy, gz + barrelLen * 0.38);
+
+    const collar = new THREE.Mesh(
+      new THREE.TorusGeometry(0.085 + gunLvl * 0.01, 0.025, 8, 12),
+      gunPurchased ? (isThermoSide ? secondaryMat : accentMat) : darkTrimMat,
+    );
+    collar.position.set(gx, gy, gz + barrelLen * 0.72);
+
+    const tipGlow = new THREE.Mesh(
+      new THREE.SphereGeometry(gunPurchased ? 0.082 : 0.055, 8, 8),
+      isThermoSide ? leftGlowMat : rightGlowMat,
+    );
+    tipGlow.position.set(gx, gy, gz + barrelLen * 0.9);
+    ship.add(barrel, collar, tipGlow);
+
+    // Доп. энергетическое кольцо для улучшенных терраформ-пушек (Ур. 2..4)
+    if (gunPurchased && gunLvl >= 2) {
+      const boostRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.115, 0.022, 8, 14),
+        isThermoSide ? leftGlowMat : rightGlowMat,
+      );
+      boostRing.position.set(gx, gy, gz + barrelLen * 0.45);
+      ship.add(boostRing);
+    }
+  }
+
   ship.userData.thrusters = thrusters;
   return ship;
 }
@@ -741,6 +886,292 @@ export function animateShipThrusters(ship: THREE.Object3D, elapsed: number, thru
     const scaleY = pulse * (0.75 + thrust * 0.55);
     flame.scale.set(0.95 + Math.sin(elapsed * 18 + i) * 0.08, scaleY, 0.95);
   }
+}
+
+/**
+ * 3D-модель гигантского БОСС-КОРАБЛЯ (Флагман-дредноут космической расы, как на Панели 2).
+ * Перед направлен по оси +Z.
+ */
+export function buildBossDreadnoughtMesh(
+  primaryHex = '#8B3DFF',
+  secondaryHex = '#F5C242',
+  accentHex = '#FF595E',
+): THREE.Group {
+  const boss = new THREE.Group();
+  const thrusters: THREE.Mesh[] = [];
+
+  const armorMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(primaryHex),
+    roughness: 0.36,
+    metalness: 0.44,
+  });
+  const darkMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#221B33'),
+    roughness: 0.45,
+    metalness: 0.68,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(secondaryHex),
+    roughness: 0.3,
+    metalness: 0.62,
+  });
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(accentHex),
+  });
+  const glowEngineMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color('#FF9F43'),
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  // Центральный массивный ромбовидный корпус флагмана
+  const mainBody = new THREE.Mesh(new THREE.OctahedronGeometry(2.1, 1), armorMat);
+  mainBody.scale.set(1.35, 0.58, 1.85);
+  boss.add(mainBody);
+
+  // Верхняя командная цитадель с пылающим визором
+  const bridge = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.35, 0.95, 8), darkMat);
+  bridge.position.set(0, 1.05, -0.2);
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.32, 0.72), coreMat);
+  visor.position.set(0, 1.12, 0.72);
+  const crownSpire = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.35, 6), trimMat);
+  crownSpire.position.set(0, 2.05, -0.35);
+  boss.add(bridge, visor, crownSpire);
+
+  // Светящееся ядро на носу (главное орудие)
+  const noseCore = new THREE.Mesh(new THREE.SphereGeometry(0.58, 14, 12), coreMat);
+  noseCore.position.set(0, 0.05, 3.25);
+  const noseRing = new THREE.Mesh(new THREE.TorusGeometry(0.88, 0.14, 10, 20), trimMat);
+  noseRing.position.set(0, 0.05, 2.95);
+  boss.add(noseCore, noseRing);
+
+  // Широкие бронированные крылья дредноута с тяжёлыми орудийными гондолами и ракетными пилонами
+  for (const side of [-1, 1]) {
+    const innerWing = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.42, 2.5), armorMat);
+    innerWing.position.set(side * 2.8, 0.05, -0.25);
+    innerWing.rotation.y = -side * 0.28;
+    innerWing.rotation.z = side * 0.08;
+    boss.add(innerWing);
+
+    const outerBlade = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.24, 1.45), darkMat);
+    outerBlade.position.set(side * 4.9, 0.35, -0.85);
+    outerBlade.rotation.y = -side * 0.42;
+    outerBlade.rotation.z = side * 0.22;
+    boss.add(outerBlade);
+
+    const goldRib = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.14, 0.35), trimMat);
+    goldRib.position.set(side * 3.1, 0.3, 0.65);
+    goldRib.rotation.y = -side * 0.28;
+    boss.add(goldRib);
+
+    // Крыльевые пушки
+    const cannonPod = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 2.2, 10), darkMat);
+    cannonPod.rotation.x = Math.PI / 2;
+    cannonPod.position.set(side * 3.6, -0.15, 1.35);
+    const cannonTip = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), coreMat);
+    cannonTip.position.set(side * 3.6, -0.15, 2.5);
+    boss.add(cannonPod, cannonTip);
+
+    // Реактивные сопла на корме
+    for (const offset of [1.1, 2.5]) {
+      const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.48, 0.85, 12), darkMat);
+      nozzle.rotation.x = Math.PI / 2;
+      nozzle.position.set(side * offset, -0.05, -2.9);
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.4, 1.85, 10), glowEngineMat);
+      flame.rotation.x = -Math.PI / 2;
+      flame.position.set(side * offset, -0.05, -4.1);
+      thrusters.push(flame);
+      boss.add(nozzle, flame);
+    }
+  }
+
+  // Силовое кольцо вокруг флагмана
+  const shieldRing = new THREE.Mesh(
+    new THREE.TorusGeometry(5.6, 0.09, 10, 40),
+    new THREE.MeshBasicMaterial({
+      color: accentHex,
+      transparent: true,
+      opacity: 0.42,
+    }),
+  );
+  shieldRing.rotation.x = Math.PI / 2;
+  boss.add(shieldRing);
+
+  boss.userData.thrusters = thrusters;
+  return boss;
+}
+
+/**
+ * 3D-модель тяжёлого КРЕЙСЕРА расы (в 2.2x крупнее истребителя, со щитовым контуром
+ * и парными пусковыми установками тяжёлых ракет). Перед направлен по оси +Z.
+ */
+export function buildCruiserMesh(
+  primaryHex = '#E87A30',
+  secondaryHex = '#F5C242',
+  accentHex = '#48BFE3',
+): THREE.Group {
+  const cruiser = new THREE.Group();
+  const thrusters: THREE.Mesh[] = [];
+
+  const hullMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(primaryHex),
+    roughness: 0.38,
+    metalness: 0.42,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#233240'),
+    roughness: 0.45,
+    metalness: 0.65,
+  });
+  const secMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(secondaryHex),
+    roughness: 0.32,
+    metalness: 0.55,
+  });
+  const glowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(accentHex) });
+  const flameMat = new THREE.MeshBasicMaterial({
+    color: '#FF9F43',
+    transparent: true,
+    opacity: 0.86,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  // Массивный удлинённый корпус крейсера
+  const mainHull = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.92, 4.1), hullMat);
+  cruiser.add(mainHull);
+
+  const bow = new THREE.Mesh(new THREE.ConeGeometry(1.05, 1.55, 6), secMat);
+  bow.rotation.x = Math.PI / 2;
+  bow.position.set(0, 0, 2.75);
+  cruiser.add(bow);
+
+  // Командная рубка
+  const bridge = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.62, 1.45), trimMat);
+  bridge.position.set(0, 0.72, -0.35);
+  const bridgeWindow = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.22, 0.25), glowMat);
+  bridgeWindow.position.set(0, 0.76, 0.32);
+  cruiser.add(bridge, bridgeWindow);
+
+  // Бронированные бортовые гондолы с ракетными установками
+  for (const side of [-1, 1]) {
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.28, 2.15), hullMat);
+    wing.position.set(side * 1.65, -0.05, -0.2);
+    wing.rotation.y = -side * 0.2;
+    cruiser.add(wing);
+
+    const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 2.25, 10), trimMat);
+    pod.rotation.x = Math.PI / 2;
+    pod.position.set(side * 2.15, -0.08, 0.55);
+    const launcherTip = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), glowMat);
+    launcherTip.position.set(side * 2.15, -0.08, 1.72);
+    cruiser.add(pod, launcherTip);
+
+    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.36, 0.72, 10), trimMat);
+    nozzle.rotation.x = Math.PI / 2;
+    nozzle.position.set(side * 0.95, -0.04, -2.25);
+    const flame = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.45, 8), flameMat);
+    flame.rotation.x = -Math.PI / 2;
+    flame.position.set(side * 0.95, -0.04, -3.25);
+    thrusters.push(flame);
+    cruiser.add(nozzle, flame);
+  }
+
+  // Центральный двигатель и энергоконтур щита
+  const centerFlame = new THREE.Mesh(new THREE.ConeGeometry(0.42, 1.75, 10), flameMat);
+  centerFlame.rotation.x = -Math.PI / 2;
+  centerFlame.position.set(0, 0, -3.35);
+  thrusters.push(centerFlame);
+  cruiser.add(centerFlame);
+
+  const shieldRing = new THREE.Mesh(
+    new THREE.TorusGeometry(2.85, 0.06, 8, 28),
+    new THREE.MeshBasicMaterial({
+      color: accentHex,
+      transparent: true,
+      opacity: 0.38,
+    }),
+  );
+  shieldRing.rotation.x = Math.PI / 2;
+  cruiser.userData.shieldRing = shieldRing;
+  cruiser.add(shieldRing);
+
+  cruiser.userData.thrusters = thrusters;
+  return cruiser;
+}
+
+/** 3D-модель самонаводящейся ракеты игрока */
+export function buildMissileMesh(colorHex = '#FF7D45'): THREE.Group {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.14, 0.16, 1.05, 8),
+    new THREE.MeshStandardMaterial({ color: '#E2EDF5', roughness: 0.35, metalness: 0.5 }),
+  );
+  body.rotation.x = Math.PI / 2;
+
+  const warhead = new THREE.Mesh(
+    new THREE.ConeGeometry(0.15, 0.38, 8),
+    new THREE.MeshBasicMaterial({ color: colorHex }),
+  );
+  warhead.rotation.x = Math.PI / 2;
+  warhead.position.z = 0.7;
+
+  const flame = new THREE.Mesh(
+    new THREE.ConeGeometry(0.2, 0.95, 8),
+    new THREE.MeshBasicMaterial({
+      color: '#F5C242',
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    }),
+  );
+  flame.rotation.x = -Math.PI / 2;
+  flame.position.z = -0.95;
+
+  g.add(body, warhead, flame);
+  return g;
+}
+
+/** Крупная яркая ТЯЖЁЛАЯ РАКЕТА крейсеров и босса (отлично видна для уклонения!) */
+export function buildHeavyRocketMesh(colorHex = '#FF4D2E'): THREE.Group {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.26, 0.3, 1.75, 10),
+    new THREE.MeshStandardMaterial({ color: '#2B3A4A', roughness: 0.35, metalness: 0.65 }),
+  );
+  body.rotation.x = Math.PI / 2;
+
+  const warhead = new THREE.Mesh(
+    new THREE.ConeGeometry(0.3, 0.65, 10),
+    new THREE.MeshBasicMaterial({ color: colorHex }),
+  );
+  warhead.rotation.x = Math.PI / 2;
+  warhead.position.z = 1.15;
+
+  const dangerRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.46, 0.06, 6, 14),
+    new THREE.MeshBasicMaterial({ color: '#F5C242' }),
+  );
+  dangerRing.position.z = 0.35;
+
+  const flame = new THREE.Mesh(
+    new THREE.ConeGeometry(0.38, 1.75, 8),
+    new THREE.MeshBasicMaterial({
+      color: '#FF9F1C',
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    }),
+  );
+  flame.rotation.x = -Math.PI / 2;
+  flame.position.z = -1.65;
+
+  g.add(body, warhead, dangerRing, flame);
+  return g;
 }
 
 /**

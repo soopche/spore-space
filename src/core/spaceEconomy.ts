@@ -1,10 +1,11 @@
 /**
  * Экономика Космической Эры:
  * - 4 вида планетарных ресурсов (Красная пряность, Синяя плазма, Зелёный бионектар, Фиолетовый квант)
- * - Пассивная добыча базами игрока и сбор со складов планет
- * - Магазин снаряжения (Заряды терраформирования, Наборы колоний, Лазеры Ур.1-5, Ускорители Ур.1-5)
- * - Стоимость продвинутых деталей корабля в Деньгах + ресурсах
- * - Раздельный конвертер ДНК из Этапа 2 -> Космические Деньги (1 ДНК = 50 Денег)
+ * - Медленная добыча колониями (10 мин -> 5 мин за единицу ресурса) + уровни колоний (Ур. 1..4)
+ * - Топливные баки (100 / 180 / 280 / 420), Ракеты (Ур. 1..4 + боезапас),
+ *   Раздельные терраформ-пушки (Термо-пушка Ур. 0..4 и Атмо-пушка Ур. 0..4 + секунды луча)
+ * - Лазеры (Ур. 1..5), Ускорители (Ур. 1..5), Дозаправка у нейтралов/союзников
+ * - Конвертер ДНК из Этапа 2 -> Космические Деньги (строго 50 ДНК = 1 Деньги)
  */
 
 import type {
@@ -14,6 +15,7 @@ import type {
   ShipModuleOption,
   StarSystemData,
 } from './spaceContract';
+import type { FactionRelationStatus } from './spaceFactions';
 
 export type ResourceType = 'red' | 'blue' | 'green' | 'purple';
 
@@ -30,20 +32,34 @@ export interface EconomyCost {
 }
 
 export interface SpaceInventory {
-  terraCharges: number;
+  /** Запас секунд работы Термо-пушки (инструмент [6] Темп.) */
+  thermoSeconds: number;
+  /** Запас секунд работы Атмо-пушки (инструмент [7] Атмосф.) */
+  atmoSeconds: number;
+  /** Боезапас ракет (инструмент [4] Ракеты / клавиша R) */
+  missilesCount: number;
+  /** Наборы основания колонии (инструмент [8] Колония) */
   colonyKits: number;
+  /** Устаревшее поле для обратной совместимости миграций */
+  terraCharges?: number;
 }
 
 export interface ShipTechLevels {
   laserLevel: number; // 1..5
   boosterLevel: number; // 1..5
+  fuelTankLevel: number; // 1..4 (100 / 180 / 280 / 420)
+  missileLevel: number; // 1..4
+  thermoGunLevel: number; // 0..4 (0 = не куплена!)
+  atmoGunLevel: number; // 0..4 (0 = не куплена!)
 }
 
 export const RESOURCE_TYPES: ResourceType[] = ['red', 'blue', 'green', 'purple'];
 
-export const DNA_TO_MONEY_RATE = 50;
+/** Строгий курс обмена ДНК -> Деньги: 50 ДНК = 1 Деньги */
+export const DNA_PER_MONEY = 50;
 export const INITIAL_SPACE_MONEY = 1500;
-export const DEFAULT_TEST_DNA_RESERVE = 100;
+export const DEFAULT_TEST_DNA_RESERVE = 1500;
+export const MISSILE_COOLDOWN_SEC = 5.0;
 
 export const RESOURCE_META: Record<
   ResourceType,
@@ -78,7 +94,7 @@ export const RESOURCE_META: Record<
   green: {
     id: 'green',
     name: 'Зелёный бионектар',
-    shortName: 'Нектар',
+    shortName: 'Бионектар',
     color: '#54B878',
     bgColor: 'rgba(84, 184, 120, 0.18)',
     sellPrice: 100,
@@ -111,19 +127,33 @@ export function normalizeResources(raw: Partial<ResourceBag> | undefined): Resou
 }
 
 export function createStarterInventory(): SpaceInventory {
-  return { terraCharges: 8, colonyKits: 1 };
+  return {
+    thermoSeconds: 0,
+    atmoSeconds: 0,
+    missilesCount: 5,
+    colonyKits: 1,
+  };
 }
 
 export function normalizeInventory(raw: Partial<SpaceInventory> | undefined): SpaceInventory {
   if (!raw || typeof raw !== 'object') return createStarterInventory();
   return {
-    terraCharges: Math.max(0, Math.floor(Number(raw.terraCharges ?? 8))),
+    thermoSeconds: Math.max(0, Number(Number(raw.thermoSeconds ?? 0).toFixed(1))),
+    atmoSeconds: Math.max(0, Number(Number(raw.atmoSeconds ?? 0).toFixed(1))),
+    missilesCount: Math.max(0, Math.floor(Number(raw.missilesCount ?? 5))),
     colonyKits: Math.max(0, Math.floor(Number(raw.colonyKits ?? 1))),
   };
 }
 
 export function createStarterTech(): ShipTechLevels {
-  return { laserLevel: 1, boosterLevel: 1 };
+  return {
+    laserLevel: 1,
+    boosterLevel: 1,
+    fuelTankLevel: 1,
+    missileLevel: 1,
+    thermoGunLevel: 0,
+    atmoGunLevel: 0,
+  };
 }
 
 export function normalizeTech(raw: Partial<ShipTechLevels> | undefined): ShipTechLevels {
@@ -131,6 +161,10 @@ export function normalizeTech(raw: Partial<ShipTechLevels> | undefined): ShipTec
   return {
     laserLevel: Math.max(1, Math.min(5, Math.floor(Number(raw.laserLevel ?? 1)))),
     boosterLevel: Math.max(1, Math.min(5, Math.floor(Number(raw.boosterLevel ?? 1)))),
+    fuelTankLevel: Math.max(1, Math.min(4, Math.floor(Number(raw.fuelTankLevel ?? 1)))),
+    missileLevel: Math.max(1, Math.min(4, Math.floor(Number(raw.missileLevel ?? 1)))),
+    thermoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.thermoGunLevel ?? 0)))),
+    atmoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.atmoGunLevel ?? 0)))),
   };
 }
 
@@ -157,55 +191,118 @@ export function getPlanetResourceType(
   }
 }
 
-/** Максимальный склад колонии на планете в зависимости от её размера */
-export function getColonyStorageCap(sizeClass: PlanetSizeClass): number {
+/** Максимальный склад колонии на планете в зависимости от её размера и уровня колонии */
+export function getColonyStorageCap(sizeClass: PlanetSizeClass, colonyLevel = 1): number {
+  const lvlBonus = Math.max(0, Math.min(3, Math.floor(colonyLevel || 1) - 1)) * 8;
   switch (sizeClass) {
     case 'small':
-      return 12;
+      return 12 + lvlBonus;
     case 'giant':
-      return 36;
+      return 36 + lvlBonus;
     default:
-      return 20;
+      return 20 + lvlBonus;
   }
 }
 
-/** Скорость пассивной добычи (единиц ресурса в минуту) */
-export function getColonyProductionRatePerMin(
-  sizeClass: PlanetSizeClass,
-  tScore: number,
-  colonyCount: number,
-): number {
-  if (colonyCount <= 0) return 0;
-  const sizeMult = sizeClass === 'giant' ? 1.85 : sizeClass === 'small' ? 0.72 : 1.0;
-  const tMult = 1 + Math.max(0, tScore) * 0.45;
-  const basePerColony = 1.6;
-  return Number((basePerColony * colonyCount * sizeMult * tMult).toFixed(2));
+/**
+ * Интервал добычи 1 единицы ресурса на колонии игрока (секунды):
+ * - T0, колония Ур.1: 600 сек (10 минут)
+ * - T3, колония Ур.4: 300 сек (5 минут)
+ */
+export function getColonyMiningIntervalSec(tScore: number, colonyLevel: number): number {
+  const clampedT = Math.max(0, Math.min(3, Math.floor(tScore || 0)));
+  const clampedLvl = Math.max(1, Math.min(4, Math.floor(colonyLevel || 1)));
+  const progress = (clampedT / 3) * 0.5 + ((clampedLvl - 1) / 3) * 0.5;
+  return Math.round(600 - 300 * progress);
 }
 
-/** Обновляет накопленные на базах игрока ресурсы за elapsedSec секунд */
+/** Сколько секунд осталось до следующей единицы ресурса на колонии */
+export function getNextResourceCountdownSec(planet: PlanetData): number {
+  if (planet.owner !== 'player' || planet.colonyCount <= 0) return 0;
+  const lvl = Math.max(1, Math.min(4, Math.floor(planet.colonyLevel || 1)));
+  const cap = planet.storageCap || getColonyStorageCap(planet.sizeClass, lvl);
+  if ((planet.storedResources || 0) >= cap) return 0;
+  const interval = getColonyMiningIntervalSec(planet.tScore, lvl);
+  const progress = Math.max(0, planet.miningProgressSec || 0);
+  return Math.max(0, Math.ceil(interval - progress));
+}
+
+/** Форматирует секунды в MM:SS */
+export function formatCountdownMMSS(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/** Скорость добычи (ед/мин) для отображения в сводке */
+export function getColonyProductionRatePerMin(
+  _sizeClass: PlanetSizeClass,
+  tScore: number,
+  colonyCount: number,
+  colonyLevel = 1,
+): number {
+  if (colonyCount <= 0) return 0;
+  const intervalSec = getColonyMiningIntervalSec(tScore, colonyLevel);
+  return Number((60 / intervalSec).toFixed(2));
+}
+
+export const COLONY_UPGRADE_COSTS: Record<number, EconomyCost> = {
+  2: { money: 950, resources: { red: 3, green: 3, blue: 2 } },
+  3: { money: 1900, resources: { red: 6, green: 6, blue: 4, purple: 2 } },
+  4: { money: 3500, resources: { red: 10, green: 8, blue: 8, purple: 5 } },
+};
+
+export function getColonyUpgradeCost(currentLevel: number): EconomyCost | null {
+  const nextLevel = Math.floor(currentLevel || 1) + 1;
+  return COLONY_UPGRADE_COSTS[nextLevel] ?? null;
+}
+
+/** Обновляет медленную добычу (1 ед за 300..600с) на всех колониях игрока за elapsedSec секунд */
 export function advanceGalaxyProduction(
   galaxy: StarSystemData[],
   elapsedSec: number,
 ): StarSystemData[] {
   if (elapsedSec <= 0) return galaxy;
-  const dtMin = elapsedSec / 60;
   let changed = false;
 
   const nextGalaxy = galaxy.map((sys) => {
     let sysChanged = false;
     const nextPlanets = sys.planets.map((pl) => {
       if (pl.owner !== 'player' || pl.colonyCount <= 0) return pl;
-      const cap = pl.storageCap || getColonyStorageCap(pl.sizeClass);
-      const current = pl.storedResources || 0;
-      if (current >= cap) return pl;
-      const rate = getColonyProductionRatePerMin(pl.sizeClass, pl.tScore, pl.colonyCount);
-      const added = rate * dtMin;
-      if (added <= 0) return pl;
-      const nextStored = Math.min(cap, Number((current + added).toFixed(2)));
-      if (nextStored === current) return pl;
+      const lvl = Math.max(1, Math.min(4, Math.floor(pl.colonyLevel || 1)));
+      const cap = pl.storageCap || getColonyStorageCap(pl.sizeClass, lvl);
+      const current = Math.floor(pl.storedResources || 0);
+      if (current >= cap) {
+        if ((pl.miningProgressSec || 0) !== 0) {
+          sysChanged = true;
+          changed = true;
+          return { ...pl, storedResources: cap, storageCap: cap, miningProgressSec: 0 };
+        }
+        return pl;
+      }
+
+      const interval = getColonyMiningIntervalSec(pl.tScore, lvl);
+      let progress = (pl.miningProgressSec || 0) + elapsedSec;
+      const produced = Math.floor(progress / interval);
+      let nextStored = current;
+      if (produced > 0) {
+        nextStored = Math.min(cap, current + produced);
+        progress = nextStored >= cap ? 0 : progress - produced * interval;
+      }
+
+      const roundedProgress = Number(progress.toFixed(1));
+      if (nextStored === current && roundedProgress === Number((pl.miningProgressSec || 0).toFixed(1))) {
+        return pl;
+      }
       sysChanged = true;
       changed = true;
-      return { ...pl, storedResources: nextStored, storageCap: cap };
+      return {
+        ...pl,
+        storedResources: nextStored,
+        storageCap: cap,
+        miningProgressSec: roundedProgress,
+      };
     });
     return sysChanged ? { ...sys, planets: nextPlanets } : sys;
   });
@@ -226,7 +323,8 @@ export function harvestPlanetStorage(planet: PlanetData): {
   return {
     nextPlanet: {
       ...planet,
-      storedResources: Number(((planet.storedResources || 0) - whole).toFixed(2)),
+      storedResources: Math.max(0, Math.floor((planet.storedResources || 0) - whole)),
+      lastCollectAt: Date.now(),
     },
     amount: whole,
     resourceType: planet.resourceType,
@@ -274,7 +372,10 @@ export function addResources(resources: ResourceBag, delta: Partial<ResourceBag>
   };
 }
 
-/** Конвертер ДНК из Этапа 2 -> Космические Деньги (строго 1 ДНК = 50 Денег) */
+/**
+ * Конвертер ДНК из Этапа 2 -> Космические Деньги.
+ * СТРОГО: 50 ДНК = 1 Деньги (остаток < 50 остаётся в запасе ДНК!).
+ */
 export function convertStage2DnaToMoney(
   stage2DnaReserve: number,
   money: number,
@@ -286,41 +387,345 @@ export function convertStage2DnaToMoney(
   moneyGained: number;
 } {
   const available = Math.max(0, Math.floor(stage2DnaReserve || 0));
-  const amount = Math.max(0, Math.min(available, Math.floor(requestedDna || 0)));
-  const moneyGained = amount * DNA_TO_MONEY_RATE;
+  const capped = Math.max(0, Math.min(available, Math.floor(requestedDna || 0)));
+  const moneyGained = Math.floor(capped / DNA_PER_MONEY);
+  const convertedDna = moneyGained * DNA_PER_MONEY;
   return {
-    nextDnaReserve: available - amount,
+    nextDnaReserve: available - convertedDna,
     nextMoney: Math.round((money || 0) + moneyGained),
-    convertedDna: amount,
+    convertedDna,
     moneyGained,
   };
 }
 
 // ============================================================================
-// Снаряжение, строения и прокачка лазеров / ускорителей (Ур. 1..5)
+// ТОПЛИВНЫЕ БАКИ (Ур. 1..4), ДОЗАПРАВКА, РАКЕТЫ (Ур. 1..4), ТЕРРАФОРМ-ПУШКИ (Ур. 0..4)
 // ============================================================================
 
+export interface FuelTankLevelSpec {
+  level: number;
+  name: string;
+  capacity: number; // 100 / 180 / 280 / 420
+  desc: string;
+  upgradeCost: EconomyCost | null;
+}
+
+export const FUEL_TANK_LEVELS: Record<number, FuelTankLevelSpec> = {
+  1: {
+    level: 1,
+    name: 'Базовый топливный бак МК-I',
+    capacity: 100,
+    desc: 'Ёмкость 100 ед. — хватает на 1–2 варп-прыжка и короткий бой',
+    upgradeCost: null,
+  },
+  2: {
+    level: 2,
+    name: 'Сдвоенные баки МК-II',
+    capacity: 180,
+    desc: 'Ёмкость 180 ед. — увеличенные бортовые баллоны',
+    upgradeCost: { money: 750, resources: { blue: 4, green: 2 } },
+  },
+  3: {
+    level: 3,
+    name: 'Крио-резервуары МК-III',
+    capacity: 280,
+    desc: 'Ёмкость 280 ед. — дальние перелёты по спиральному рукаву',
+    upgradeCost: { money: 1650, resources: { blue: 7, red: 4, purple: 2 } },
+  },
+  4: {
+    level: 4,
+    name: 'Квантовые баки «Гипер» МК-IV',
+    capacity: 420,
+    desc: 'Ёмкость 420 ед. — автономный запас флагмана империи',
+    upgradeCost: { money: 3100, resources: { blue: 10, red: 6, green: 4, purple: 5 } },
+  },
+};
+
+export function getFuelTankSpec(level: number): FuelTankLevelSpec {
+  const clamped = Math.max(1, Math.min(4, Math.floor(level || 1)));
+  return FUEL_TANK_LEVELS[clamped];
+}
+
+export function getFuelTankCapacity(level: number): number {
+  return getFuelTankSpec(level).capacity;
+}
+
+/** Стоимость полной дозаправки на орбите нейтрала, союзника или своей колонии */
+export function getRefuelCost(
+  missingFuel: number,
+  relation: FactionRelationStatus | 'player',
+): number | null {
+  const missing = Math.max(0, Math.ceil(missingFuel));
+  if (missing <= 0) return 0;
+  if (relation === 'player') return 0; // Бесплатная дозаправка на своих колониях и родной планете
+  if (relation === 'war') return null; // Враги не заправляют
+  if (relation === 'allied') return Math.max(15, Math.round(missing * 0.65));
+  return Math.max(30, Math.round(missing * 1.35));
+}
+
+export interface MissileLevelSpec {
+  level: number;
+  name: string;
+  damage: number;
+  blastRadius: number;
+  speed: number;
+  cooldownSec: number;
+  desc: string;
+  upgradeCost: EconomyCost | null;
+}
+
+export const MISSILE_LEVELS: Record<number, MissileLevelSpec> = {
+  1: {
+    level: 1,
+    name: 'Ракетные поды «Искра» МК-I',
+    damage: 110,
+    blastRadius: 4.8,
+    speed: 54,
+    cooldownSec: MISSILE_COOLDOWN_SEC,
+    desc: 'Урон 110 + взрыв 4.8 м · Перезарядка 5.0с',
+    upgradeCost: null,
+  },
+  2: {
+    level: 2,
+    name: 'Ракеты «Оса» МК-II',
+    damage: 165,
+    blastRadius: 6.4,
+    speed: 58,
+    cooldownSec: MISSILE_COOLDOWN_SEC,
+    desc: 'Урон 165 + взрыв 6.4 м · Повышенный урон по крейсерам',
+    upgradeCost: { money: 850, resources: { red: 5, blue: 2 } },
+  },
+  3: {
+    level: 3,
+    name: 'Плазмо-торпеды «Шквал» МК-III',
+    damage: 235,
+    blastRadius: 8.2,
+    speed: 63,
+    cooldownSec: MISSILE_COOLDOWN_SEC,
+    desc: 'Урон 235 + взрыв 8.2 м · Пробивает щиты дредноутов',
+    upgradeCost: { money: 1850, resources: { red: 8, blue: 4, purple: 3 } },
+  },
+  4: {
+    level: 4,
+    name: 'Квантовые торпеды МК-IV',
+    damage: 330,
+    blastRadius: 10.5,
+    speed: 68,
+    cooldownSec: MISSILE_COOLDOWN_SEC,
+    desc: 'Урон 330 + взрыв 10.5 м · Сокрушительный удар по цитаделям',
+    upgradeCost: { money: 3400, resources: { red: 12, green: 4, purple: 6 } },
+  },
+};
+
+export function getMissileSpec(level: number): MissileLevelSpec {
+  const clamped = Math.max(1, Math.min(4, Math.floor(level || 1)));
+  return MISSILE_LEVELS[clamped];
+}
+
+export interface TerraGunLevelSpec {
+  level: number; // 0 = не куплена, 1..4 = активная
+  name: string;
+  shiftPerSec: number; // Сдвиг климата в секунду при удержании ЛКМ
+  beamColorPlus: string;
+  beamColorMinus: string;
+  starterSecondsOnBuy: number;
+  desc: string;
+  upgradeCost: EconomyCost | null;
+}
+
+export const THERMO_GUN_LEVELS: Record<number, TerraGunLevelSpec> = {
+  0: {
+    level: 0,
+    name: 'Термо-пушка не установлена',
+    shiftPerSec: 0,
+    beamColorPlus: '#FF6B35',
+    beamColorMinus: '#38BDF8',
+    starterSecondsOnBuy: 0,
+    desc: 'Купите Термо-пушку в магазине снаряжения, чтобы менять температуру планет [6]',
+    upgradeCost: null,
+  },
+  1: {
+    level: 1,
+    name: 'Термо-излучатель МК-I',
+    shiftPerSec: 0.008,
+    beamColorPlus: '#FF7D45',
+    beamColorMinus: '#38BDF8',
+    starterSecondsOnBuy: 30,
+    desc: 'Плавный тепло/крио-луч (0.008/с) + 30 сек топлива в комплекте',
+    upgradeCost: { money: 600, resources: { red: 3, blue: 2 } },
+  },
+  2: {
+    level: 2,
+    name: 'Термо-излучатель МК-II',
+    shiftPerSec: 0.015,
+    beamColorPlus: '#FF6B35',
+    beamColorMinus: '#48BFE3',
+    starterSecondsOnBuy: 15,
+    desc: 'Усиленный луч нагрева/охлаждения (0.015/с)',
+    upgradeCost: { money: 1150, resources: { red: 5, blue: 3 } },
+  },
+  3: {
+    level: 3,
+    name: 'Термо-резонатор МК-III',
+    shiftPerSec: 0.025,
+    beamColorPlus: '#F59E0B',
+    beamColorMinus: '#60A5FA',
+    starterSecondsOnBuy: 20,
+    desc: 'Быстрая коррекция температуры (0.025/с)',
+    upgradeCost: { money: 2100, resources: { red: 7, blue: 5, purple: 2 } },
+  },
+  4: {
+    level: 4,
+    name: 'Термо-ядро «Гелиос» МК-IV',
+    shiftPerSec: 0.04,
+    beamColorPlus: '#FBBF24',
+    beamColorMinus: '#7CE2FF',
+    starterSecondsOnBuy: 30,
+    desc: 'Максимальная мощность термолуча (0.040/с)',
+    upgradeCost: { money: 3600, resources: { red: 10, blue: 8, purple: 5 } },
+  },
+};
+
+export const ATMO_GUN_LEVELS: Record<number, TerraGunLevelSpec> = {
+  0: {
+    level: 0,
+    name: 'Атмо-пушка не установлена',
+    shiftPerSec: 0,
+    beamColorPlus: '#54B878',
+    beamColorMinus: '#A78BFA',
+    starterSecondsOnBuy: 0,
+    desc: 'Купите Атмо-пушку в магазине снаряжения, чтобы управлять атмосферой планет [7]',
+    upgradeCost: null,
+  },
+  1: {
+    level: 1,
+    name: 'Атмо-генератор МК-I',
+    shiftPerSec: 0.008,
+    beamColorPlus: '#54B878',
+    beamColorMinus: '#A78BFA',
+    starterSecondsOnBuy: 30,
+    desc: 'Плавный атмосферный луч (0.008/с) + 30 сек топлива в комплекте',
+    upgradeCost: { money: 600, resources: { green: 3, blue: 2 } },
+  },
+  2: {
+    level: 2,
+    name: 'Атмо-генератор МК-II',
+    shiftPerSec: 0.015,
+    beamColorPlus: '#34D399',
+    beamColorMinus: '#C084FC',
+    starterSecondsOnBuy: 15,
+    desc: 'Усиленный луч сгущения/разрежения атмосферы (0.015/с)',
+    upgradeCost: { money: 1150, resources: { green: 5, blue: 3 } },
+  },
+  3: {
+    level: 3,
+    name: 'Био-конденсатор МК-III',
+    shiftPerSec: 0.025,
+    beamColorPlus: '#10B981',
+    beamColorMinus: '#A855F7',
+    starterSecondsOnBuy: 20,
+    desc: 'Ускоренное формирование атмосферы (0.025/с)',
+    upgradeCost: { money: 2100, resources: { green: 7, blue: 5, purple: 2 } },
+  },
+  4: {
+    level: 4,
+    name: 'Атмо-сфера «Гея» МК-IV',
+    shiftPerSec: 0.04,
+    beamColorPlus: '#6EE7B7',
+    beamColorMinus: '#D8B4FE',
+    starterSecondsOnBuy: 30,
+    desc: 'Максимальная мощность атмолуча (0.040/с)',
+    upgradeCost: { money: 3600, resources: { green: 10, blue: 8, purple: 5 } },
+  },
+};
+
+export function getThermoGunSpec(level: number): TerraGunLevelSpec {
+  const clamped = Math.max(0, Math.min(4, Math.floor(level || 0)));
+  return THERMO_GUN_LEVELS[clamped];
+}
+
+export function getAtmoGunSpec(level: number): TerraGunLevelSpec {
+  const clamped = Math.max(0, Math.min(4, Math.floor(level || 0)));
+  return ATMO_GUN_LEVELS[clamped];
+}
+
+// ============================================================================
+// Магазин расходников (секунды лучей, ракеты, колонии) + Лазеры / Ускорители (Ур. 1..5)
+// ============================================================================
+
+export type ShopConsumableId =
+  | 'thermo_30'
+  | 'thermo_60'
+  | 'atmo_30'
+  | 'atmo_60'
+  | 'missiles_5'
+  | 'missiles_10'
+  | 'colony_kit';
+
 export interface ShopConsumableDef {
-  id: 'terra_pack' | 'colony_kit';
+  id: ShopConsumableId;
   name: string;
   desc: string;
   grantAmount: number;
+  unitLabel: string;
   cost: EconomyCost;
 }
 
 export const SHOP_CONSUMABLES: ShopConsumableDef[] = [
   {
-    id: 'terra_pack',
-    name: 'Заряды терраформирования (×6)',
-    desc: 'Топливо для инструментов климата [4] Температура и [5] Атмосфера',
-    grantAmount: 6,
-    cost: { money: 320, resources: { green: 2, blue: 2 } },
+    id: 'missiles_5',
+    name: 'Боекомплект ракет (+5 шт)',
+    desc: 'Боезапас для инструмента [4] Ракеты и клавиши [R]',
+    grantAmount: 5,
+    unitLabel: 'шт',
+    cost: { money: 240, resources: { red: 2 } },
+  },
+  {
+    id: 'missiles_10',
+    name: 'Кассета ракет (+10 шт)',
+    desc: 'Выгодный запас мощных ракет с уроном по области',
+    grantAmount: 10,
+    unitLabel: 'шт',
+    cost: { money: 430, resources: { red: 3, blue: 1 } },
+  },
+  {
+    id: 'thermo_30',
+    name: 'Топливо Термо-луча (+30 сек)',
+    desc: 'Секунды непрерывного удержания ЛКМ для инструмента [6] Темп.',
+    grantAmount: 30,
+    unitLabel: 'сек',
+    cost: { money: 220, resources: { red: 2 } },
+  },
+  {
+    id: 'thermo_60',
+    name: 'Баллон Термо-луча (+60 сек)',
+    desc: 'Большой запас терморегуляции климата планет',
+    grantAmount: 60,
+    unitLabel: 'сек',
+    cost: { money: 390, resources: { red: 3, blue: 1 } },
+  },
+  {
+    id: 'atmo_30',
+    name: 'Топливо Атмо-луча (+30 сек)',
+    desc: 'Секунды непрерывного удержания ЛКМ для инструмента [7] Атмосф.',
+    grantAmount: 30,
+    unitLabel: 'сек',
+    cost: { money: 220, resources: { green: 2 } },
+  },
+  {
+    id: 'atmo_60',
+    name: 'Баллон Атмо-луча (+60 сек)',
+    desc: 'Большой запас атмосферного терраформирования',
+    grantAmount: 60,
+    unitLabel: 'сек',
+    cost: { money: 390, resources: { green: 3, blue: 1 } },
   },
   {
     id: 'colony_kit',
-    name: 'Набор колонии (Поселение)',
-    desc: 'Позволяет основать добывающую базу [7] на планете уровня T1+',
+    name: 'Набор колонии (+1 шт)',
+    desc: 'Позволяет основать добывающую базу [8] на планете уровня T1+',
     grantAmount: 1,
+    unitLabel: 'шт',
     cost: { money: 650, resources: { red: 3, green: 3 } },
   },
 ];
@@ -469,12 +874,23 @@ export function getBoosterSpec(level: number): BoosterLevelSpec {
   return BOOSTER_LEVELS[clamped];
 }
 
+export type ShipModuleCategory =
+  | 'hull'
+  | 'cockpit'
+  | 'wings'
+  | 'engine'
+  | 'weapon'
+  | 'accessory'
+  | 'fuelTank'
+  | 'missilePod'
+  | 'terraformGun';
+
 /**
  * Цена разблокировки продвинутых деталей корабля в Редакторе (Tier 2 и Tier 3)
  * в Деньгах + ресурсах (Tier 1 доступны бесплатно с самого старта).
  */
 export function getShipModuleUnlockCost(
-  category: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory',
+  category: ShipModuleCategory,
   option: ShipModuleOption,
 ): EconomyCost | null {
   if (option.tier <= 1) return null;
@@ -492,9 +908,14 @@ export function getShipModuleUnlockCost(
         return { money: 600, resources: { blue: 3, green: 2 } };
       case 'accessory':
         return { money: 550, resources: { green: 2, purple: 1 } };
+      case 'fuelTank':
+        return { money: 740, resources: { blue: 5, green: 2 } };
+      case 'missilePod':
+        return { money: 820, resources: { red: 5, purple: 2 } };
+      case 'terraformGun':
+        return { money: 760, resources: { green: 5, blue: 3 } };
     }
   }
-  // Tier 3 (элитные модули флагмана)
   switch (category) {
     case 'weapon':
       return { money: 1950, resources: { red: 8, purple: 5 } };
@@ -508,12 +929,15 @@ export function getShipModuleUnlockCost(
       return { money: 1650, resources: { blue: 6, purple: 4 } };
     case 'accessory':
       return { money: 1550, resources: { red: 5, purple: 4 } };
+    case 'fuelTank':
+      return { money: 1850, resources: { blue: 10, purple: 5 } };
+    case 'missilePod':
+      return { money: 2150, resources: { red: 10, purple: 6 } };
+    case 'terraformGun':
+      return { money: 1950, resources: { green: 10, blue: 6, purple: 4 } };
   }
 }
 
-export function makeModuleUnlockKey(
-  category: 'hull' | 'cockpit' | 'wings' | 'engine' | 'weapon' | 'accessory',
-  id: number,
-): string {
+export function makeModuleUnlockKey(category: ShipModuleCategory, id: number): string {
   return `${category}:${id}`;
 }
