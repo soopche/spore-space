@@ -231,11 +231,49 @@ export function createDefaultTestSave(): SpaceSaveState {
   };
 }
 
+export function buildHomeVisitMission(
+  save: SpaceSaveState,
+  planet: PlanetData,
+  returnUrl: string,
+): SpaceToAdventureMission {
+  const accumulatedDna = Math.max(0, Math.round(save.dnaPoints || 0));
+  return {
+    mode: 'home_visit',
+    missionInstanceId: `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    returnUrl,
+    planetId: planet.id,
+    planetName: planet.name,
+    seed: planet.seed,
+    biome: planet.biome,
+    gravity: planet.gravity,
+    skyColor: planet.skyColor,
+    questType: planet.questType,
+    difficulty: planet.difficulty,
+    dnaBonus: accumulatedDna,
+    dnaPoints: accumulatedDna,
+    hero: {
+      species: save.species,
+      diet: save.diet,
+      appearance: save.appearance,
+      heroLevel: save.heroLevel,
+      stats: save.stats,
+      heroPartsSnapshot: save.heroPartsSnapshot,
+    },
+    squad: save.squad.map((m) => ({ ...m })),
+    room: save.room ?? null,
+    isHost: save.isHost ?? false,
+    playerName: save.playerName ?? null,
+  };
+}
+
 export function buildAdventureMission(
   save: SpaceSaveState,
   planet: PlanetData,
   returnUrl: string,
 ): SpaceToAdventureMission {
+  if (planet.isHomeworld) {
+    return buildHomeVisitMission(save, planet, returnUrl);
+  }
   const shipStats = computeShipStats(save.shipConfig, save.stats);
   const deploySquad = save.squad.slice(0, shipStats.maxSquadSize);
 

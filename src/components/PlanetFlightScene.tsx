@@ -13,6 +13,7 @@ import {
   ArrowUp,
   ArrowDown,
   Sparkles,
+  Home,
 } from 'lucide-react';
 import {
   CargoItem,
@@ -1289,17 +1290,31 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           <button
             type="button"
             tabIndex={-1}
+            data-testid="planet-stage2-landing-btn"
             onClick={(e) => {
               e.currentTarget.blur();
               handleStage2Click();
             }}
             disabled={isDescending}
-            className="flex items-center gap-2.5 px-6 py-2.5 rounded-xl bg-[#1A2D3D] hover:bg-[#233E54] border-2 border-[#F5C242] text-[#F5C242] font-display font-extrabold text-sm tracking-wide shadow-xl transition-transform hover:scale-[1.02] whitespace-nowrap cursor-pointer"
+            className={`flex items-center gap-2.5 px-6 py-2.5 rounded-xl border-2 font-display font-extrabold text-sm tracking-wide shadow-xl transition-transform hover:scale-[1.02] whitespace-nowrap cursor-pointer ${
+              planet.isHomeworld
+                ? 'bg-[#17332F] hover:bg-[#1E443E] border-[#54B878] text-[#89F0B0]'
+                : 'bg-[#1A2D3D] hover:bg-[#233E54] border-[#F5C242] text-[#F5C242]'
+            }`}
           >
             {isDescending ? (
               <>
                 <Sparkles className="w-4 h-4" />
-                <span>Спуск десанта в Этап 2...</span>
+                <span>
+                  {planet.isHomeworld
+                    ? 'Посадка на родную базу...'
+                    : 'Спуск десанта в Этап 2...'}
+                </span>
+              </>
+            ) : planet.isHomeworld ? (
+              <>
+                <Home className="w-4 h-4 text-[#54B878]" />
+                <span>Сесть на родную планету (База / Нанять отряд)</span>
               </>
             ) : (
               <>

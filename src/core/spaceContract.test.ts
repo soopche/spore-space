@@ -23,6 +23,7 @@ import {
 import {
   STAGE2_URL,
   buildAdventureMission,
+  buildHomeVisitMission,
   buildStage2MissionUrl,
   createDefaultTestSave,
   parseIncomingHash,
@@ -290,4 +291,112 @@ test('Mission bridge builds valid Stage 2 launch URL with encoded mission payloa
   assert.equal(decoded.planetId, planet.id);
   assert.equal(decoded.hero.species, save.species);
   assert.equal(decoded.hero.heroLevel, 15);
+});
+
+test('Homeworld landing builds mode=home_visit ticket with surviving squad and accumulated DNA bonus', () => {
+  const save = createDefaultTestSave();
+  save.dnaPoints = 2450;
+  const homeworld = save.galaxy[0].planets[0];
+  assert.equal(homeworld.isHomeworld, true);
+
+  const mission = buildHomeVisitMission(save, homeworld, 'https://space.example.app/');
+  const autoMission = buildAdventureMission(save, homeworld, 'https://space.example.app/');
+  assert.equal(mission.mode, 'home_visit');
+  assert.equal(autoMission.mode, 'home_visit');
+  assert.equal(mission.returnUrl, 'https://space.example.app/');
+  assert.equal(mission.dnaBonus, 2450);
+  assert.equal(mission.dnaPoints, 2450);
+  assert.equal(mission.squad.length, save.squad.length);
+  assert.ok(mission.missionInstanceId.startsWith('home_'));
+
+  const url = buildStage2MissionUrl(mission, 'https://space.example.app');
+  const decoded = decodeBase64UrlUtf8<typeof mission>(url.split('#mission=')[1]);
+  assert.equal(decoded.mode, 'home_visit');
+  assert.equal(decoded.dnaBonus, 2450);
+  assert.equal(decoded.squad.length, save.squad.length);
+});
+
+test('home_resupply #result= updates squad & hero without altering galaxy conquest status and returns to homeworld orbit', () => {
+  const save = createDefaultTestSave();
+  const homeworld = save.galaxy[0].planets[0];
+  const remoteSystem = save.galaxy[3];
+  const remotePlanet = remoteSystem.planets[0];
+  // Симулируем, что игрок ранее был в далёкой системе, а одна из планет уже захвачена
+  save.currentSystemId = remoteSystem.id;
+  save.currentPlanetId = remotePlanet.id;
+  save.galaxy[1].planets[0].conquered = true;
+  save.galaxy[1].planets[0].owner = 'player';
+  const galaxySnapshotBefore = JSON.stringify(save.galaxy);
+
+  const resupplyResult: AdventureToSpaceResult = {
+    missionInstanceId: 'home_resupply_001',
+    planetId: remotePlanet.id,
+    status: 'home_resupply',
+    xpGained: 0,
+    dnaLoot: 0,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: true, // Даже если придёт true, home_resupply НЕ должен менять захват планет!
+    squadSurvivors: [
+      {
+        id: 'cmd-1',
+        name: 'Полководец',
+        role: 'infantry',
+        level: 22,
+        maxHp: 2800,
+        isCommander: true,
+        upgradeTier: 3,
+      },
+      {
+        id: 'sq-new',
+        name: 'Новый Гвардеец',
+        role: 'guardian',
+        level: 14,
+        maxHp: 950,
+        upgradeTier: 2,
+      },
+    ],
+    hero: {
+      species: 'Огненный Плавник II',
+      heroLevel: 19,
+      appearance: {
+        primaryColor: '#48BFE3',
+        secondaryColor: '#F5C242',
+        patternColor: '#E87A30',
+        pattern: 'biolum',
+      },
+      stats: {
+        physique: 48,
+        agility: 44,
+        stamina: 38,
+        health: 52,
+        intellect: 46,
+        leadership: 40,
+      },
+      dnaPoints: 890,
+    },
+  };
+
+  const first = applyAdventureResultToSave(save, resupplyResult);
+  assert.equal(first.applied, true);
+  // Галактика и статус захвата планет остались нетронутыми
+  assert.equal(JSON.stringify(first.nextSave.galaxy), galaxySnapshotBefore);
+  assert.equal(first.nextSave.galaxy[3].planets[0].conquered, remotePlanet.conquered);
+  // Корабль вернулся на орбиту родной планеты
+  assert.equal(first.nextSave.currentSystemId, save.galaxy[0].id);
+  assert.equal(first.nextSave.currentPlanetId, homeworld.id);
+  assert.equal(first.nextSave.lastMode, 'planet_flight');
+  // Обновлены отряд и капитан
+  assert.equal(first.nextSave.squad.length, 2);
+  assert.equal(first.nextSave.squad[1].name, 'Новый Гвардеец');
+  assert.equal(first.nextSave.species, 'Огненный Плавник II');
+  assert.equal(first.nextSave.heroLevel, 19);
+  assert.equal(first.nextSave.appearance.primaryColor, '#48BFE3');
+  assert.equal(first.nextSave.stats.intellect, 46);
+  assert.equal(first.nextSave.dnaPoints, 890);
+
+  // Повторная обработка (F5) игнорируется
+  const second = applyAdventureResultToSave(first.nextSave, resupplyResult);
+  assert.equal(second.applied, false);
 });

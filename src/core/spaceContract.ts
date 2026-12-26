@@ -65,9 +65,11 @@ export type AdventureQuestType =
   | 'base_assault'
   | 'safari_capture';
 
-/** Билет на высадку, который Игра 3 отправляет в Игру 2 через #mission= */
+export type SpaceMissionMode = 'adventure' | 'home_visit';
+
+/** Билет на высадку (приключение или визит на родную базу), который Игра 3 отправляет в Игру 2 через #mission= */
 export interface SpaceToAdventureMission {
-  mode: 'adventure';
+  mode: SpaceMissionMode;
   missionInstanceId: string;
   returnUrl: string;
   planetId: string;
@@ -78,6 +80,9 @@ export interface SpaceToAdventureMission {
   skyColor: string;
   questType: AdventureQuestType;
   difficulty: number; // 1..5
+  /** Накопленный бонус ДНК для траты на родной базе при mode === 'home_visit' */
+  dnaBonus?: number;
+  dnaPoints?: number;
   hero: {
     species: string;
     diet: DietType;
@@ -92,11 +97,21 @@ export interface SpaceToAdventureMission {
   playerName?: string | null;
 }
 
+export interface AdventureHeroUpdate {
+  species?: string;
+  diet?: DietType;
+  appearance?: CreatureAppearance;
+  heroLevel?: number;
+  stats?: CoreStats;
+  dnaPoints?: number;
+  heroPartsSnapshot?: unknown[];
+}
+
 /** Квитанция возврата, которую Игра 2 присылает обратно в Игру 3 через #result= */
 export interface AdventureToSpaceResult {
   missionInstanceId: string;
   planetId: string;
-  status: 'victory' | 'evacuated' | 'defeat';
+  status: 'victory' | 'evacuated' | 'defeat' | 'home_resupply';
   xpGained: number;
   dnaLoot: number;
   creditsLoot: number;
@@ -104,6 +119,8 @@ export interface AdventureToSpaceResult {
   capturedCreatures: string[];
   planetConquered: boolean;
   squadSurvivors: Stage2SquadTransfer[];
+  /** Обновлённые данные капитана при возврате с родной базы (status === 'home_resupply') */
+  hero?: AdventureHeroUpdate;
 }
 
 // ============================================================================
@@ -1175,12 +1192,77 @@ export function applyAdventureResultToSave(
   result: AdventureToSpaceResult,
 ): { nextSave: SpaceSaveState; applied: boolean; planetName: string } {
   if (save.processedMissionIds.includes(result.missionInstanceId)) {
-    const existingPlanet = findPlanetInGalaxy(save.galaxy, result.planetId);
+    const existingPlanet =
+      result.status === 'home_resupply'
+        ? findHomeworldInGalaxy(save.galaxy)
+        : findPlanetInGalaxy(save.galaxy, result.planetId);
     return {
       nextSave: save,
       applied: false,
       planetName: existingPlanet?.planet.name ?? 'Неизвестная планета',
     };
+  }
+
+  // Возврат с Родной планеты (База / Наём отряда / Переодевание) — без сброса и изменения галактики
+  if (result.status === 'home_resupply') {
+    const home =
+      findHomeworldInGalaxy(save.galaxy) ?? findPlanetInGalaxy(save.galaxy, result.planetId);
+    const homeName = home?.planet.name ?? 'Родная планета';
+
+    const nextSpecies = result.hero?.species?.trim() || save.species;
+    const nextDiet = result.hero?.diet || save.diet;
+    const nextAppearance: CreatureAppearance = result.hero?.appearance
+      ? { ...save.appearance, ...result.hero.appearance }
+      : save.appearance;
+    const nextStats: CoreStats = result.hero?.stats
+      ? { ...save.stats, ...result.hero.stats }
+      : save.stats;
+    const nextHeroLevel =
+      typeof result.hero?.heroLevel === 'number' && result.hero.heroLevel > 0
+        ? result.hero.heroLevel
+        : save.heroLevel;
+    const nextPartsSnapshot =
+      result.hero?.heroPartsSnapshot !== undefined
+        ? result.hero.heroPartsSnapshot
+        : save.heroPartsSnapshot;
+    const nextDnaPoints =
+      typeof result.hero?.dnaPoints === 'number'
+        ? Math.max(0, result.hero.dnaPoints)
+        : save.dnaPoints + Math.max(0, result.dnaLoot || 0);
+
+    const rawSquad =
+      Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
+        ? result.squadSurvivors
+        : save.squad;
+    const hasCommander = rawSquad.some((m) => m.isCommander);
+    const nextSquad: Stage2SquadTransfer[] = rawSquad.map((member, idx) => ({
+      ...member,
+      isCommander: hasCommander ? Boolean(member.isCommander) : idx === 0,
+    }));
+
+    const refreshedShipStats = computeShipStats(save.shipConfig, nextStats);
+
+    const nextSave: SpaceSaveState = {
+      ...save,
+      species: nextSpecies,
+      diet: nextDiet,
+      appearance: nextAppearance,
+      heroLevel: nextHeroLevel,
+      stats: nextStats,
+      heroPartsSnapshot: nextPartsSnapshot,
+      dnaPoints: nextDnaPoints,
+      credits: save.credits + Math.max(0, result.creditsLoot || 0),
+      squad: nextSquad,
+      shipHullHp: refreshedShipStats.shield,
+      shipEnergy: refreshedShipStats.maxEnergy,
+      // Галактика и статус захвата планет не трогаем — возвращаем корабль на орбиту родной планеты
+      currentSystemId: home?.system.id ?? save.currentSystemId,
+      currentPlanetId: home?.planet.id ?? save.currentPlanetId,
+      processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+      lastMode: 'planet_flight',
+    };
+
+    return { nextSave, applied: true, planetName: homeName };
   }
 
   const found = findPlanetInGalaxy(save.galaxy, result.planetId);
@@ -1275,6 +1357,19 @@ export function findPlanetInGalaxy(
   for (const system of galaxy) {
     const planet = system.planets.find((p) => p.id === planetId);
     if (planet) return { system, planet };
+  }
+  return null;
+}
+
+export function findHomeworldInGalaxy(
+  galaxy: StarSystemData[],
+): { system: StarSystemData; planet: PlanetData } | null {
+  for (const system of galaxy) {
+    const home = system.planets.find((p) => p.isHomeworld);
+    if (home) return { system, planet: home };
+  }
+  if (galaxy[0]?.planets[0]) {
+    return { system: galaxy[0], planet: galaxy[0].planets[0] };
   }
   return null;
 }

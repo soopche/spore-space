@@ -20,6 +20,7 @@ import { generateGalaxy } from './core/galaxyGenerator';
 import {
   STAGE2_URL,
   buildAdventureMission,
+  buildHomeVisitMission,
   buildStage2MissionUrl,
   clearSpaceSave,
   clearUrlHash,
@@ -52,10 +53,10 @@ export default function App() {
 
   const toastTimerRef = useRef<number>(0);
 
-  const notify = useCallback((msg: string) => {
+  const notify = useCallback((msg: string, durationMs = 4500) => {
     setToast(msg);
     window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 4200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
 
   // Первичная инициализация: проверка #dna= / #result= / localStorage / ?autostart=1
@@ -92,8 +93,15 @@ export default function App() {
       setMode('planet_flight');
       setScreen('playing');
       if (applied) {
-        spaceAudio.playVictory();
-        setMissionResultModal({ result: incoming.result, planetName });
+        if (incoming.result.status === 'home_resupply') {
+          spaceAudio.playBuildStage();
+          notify('Экипаж и снаряжение обновлены на родной планете!', 6500);
+        } else {
+          spaceAudio.playVictory();
+          setMissionResultModal({ result: incoming.result, planetName });
+        }
+      } else if (incoming.result.status === 'home_resupply') {
+        notify('Обновление экипажа на родной планете уже применено.');
       } else {
         notify(`Награда за миссию на ${planetName} уже была начислена.`);
       }
@@ -369,7 +377,7 @@ export default function App() {
     [],
   );
 
-  // Мост высадки в Игру 2 (#mission=)
+  // Мост высадки в Игру 2 (#mission=): приключение или визит на Родную базу (mode: 'home_visit')
   const handleTriggerStage2Landing = useCallback(() => {
     if (!save || !currentPlanet) return;
     const savedState: SpaceSaveState = { ...save, lastMode: 'planet_flight' };
@@ -377,7 +385,9 @@ export default function App() {
 
     const origin = window.location.origin;
     const returnUrl = `${origin}${window.location.pathname}`;
-    const mission = buildAdventureMission(savedState, currentPlanet, returnUrl);
+    const mission = currentPlanet.isHomeworld
+      ? buildHomeVisitMission(savedState, currentPlanet, returnUrl)
+      : buildAdventureMission(savedState, currentPlanet, returnUrl);
     const targetUrl = buildStage2MissionUrl(mission, origin);
 
     window.location.assign(targetUrl);
