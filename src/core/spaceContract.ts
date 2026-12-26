@@ -1,0 +1,1308 @@
+/**
+ * Точный контракт совместимости с Игрой 2 («Эволюция: Берег и Стая»)
+ * и чистая игровая логика Космической Эры (Этап 3):
+ * - Разделённый уровень Корабля (начинается с Ур.1) и Капитана/Отряда из Игры 2
+ * - Система очков строительства корабля (старт 400 очков, рост с уровнем корабля и квестами)
+ * - Разновидности и размеры деталей (0.7x .. 1.8x), напрямую влияющие на характеристики и цену сборки
+ */
+
+export type DietType = 'carnivore' | 'herbivore' | 'omnivore';
+export type AppearancePattern = 'solid' | 'spots' | 'stripes' | 'gradient' | 'biolum';
+export type SquadClass = 'infantry' | 'archer' | 'gatherer' | 'guardian' | 'flier';
+
+export interface CreatureAppearance {
+  primaryColor: string;
+  secondaryColor: string;
+  patternColor: string;
+  pattern: AppearancePattern;
+}
+
+export interface CoreStats {
+  physique: number;
+  agility: number;
+  stamina: number;
+  health: number;
+  intellect: number;
+  leadership: number;
+}
+
+export interface Stage2SquadTransfer {
+  id: string;
+  name: string;
+  role: SquadClass;
+  level: number;
+  maxHp: number;
+  isCommander?: boolean;
+  customColor?: string;
+  upgradeTier?: number; // 0..3
+}
+
+/** Пакет, который Игра 2 передаёт в #dna= при взлёте с космодрома (eraIndex === 6) */
+export interface Stage2ToSpacePayload {
+  source: 'evo_shore_stage2';
+  version: number;
+  species: string;
+  diet: DietType;
+  appearance: CreatureAppearance;
+  heroLevel: number;
+  stats: CoreStats;
+  dnaPoints: number;
+  pearls?: number;
+  eraIndex: number;
+  squad: Stage2SquadTransfer[];
+  room?: string | null;
+  isHost?: boolean;
+  playerName?: string | null;
+  fromUrl?: string | null;
+  heroPartsSnapshot?: unknown[];
+}
+
+export type PlanetBiome = 'lush' | 'volcanic' | 'ice' | 'desert' | 'toxic' | 'crystal';
+export type AdventureQuestType =
+  | 'labyrinth'
+  | 'super_boss'
+  | 'puzzle_ruins'
+  | 'base_assault'
+  | 'safari_capture';
+
+/** Билет на высадку, который Игра 3 отправляет в Игру 2 через #mission= */
+export interface SpaceToAdventureMission {
+  mode: 'adventure';
+  missionInstanceId: string;
+  returnUrl: string;
+  planetId: string;
+  planetName: string;
+  seed: number;
+  biome: PlanetBiome;
+  gravity: number; // 0.55 .. 1.35
+  skyColor: string;
+  questType: AdventureQuestType;
+  difficulty: number; // 1..5
+  hero: {
+    species: string;
+    diet: DietType;
+    appearance: CreatureAppearance;
+    heroLevel: number;
+    stats: CoreStats;
+    heroPartsSnapshot?: unknown[];
+  };
+  squad: Stage2SquadTransfer[];
+  room?: string | null;
+  isHost?: boolean;
+  playerName?: string | null;
+}
+
+/** Квитанция возврата, которую Игра 2 присылает обратно в Игру 3 через #result= */
+export interface AdventureToSpaceResult {
+  missionInstanceId: string;
+  planetId: string;
+  status: 'victory' | 'evacuated' | 'defeat';
+  xpGained: number;
+  dnaLoot: number;
+  creditsLoot: number;
+  relics: string[];
+  capturedCreatures: string[];
+  planetConquered: boolean;
+  squadSurvivors: Stage2SquadTransfer[];
+}
+
+// ============================================================================
+// Состояние Космической Эры (Этап 3)
+// ============================================================================
+
+export type SpaceGameMode = 'spaceport' | 'ship_builder' | 'planet_flight' | 'galaxy';
+export type FactionOwner = 'player' | 'neutral' | 'hostile' | 'wild';
+
+export interface ShipPartScales {
+  hull: number; // 0.7 .. 1.8
+  cockpit: number; // 0.7 .. 1.8
+  wings: number; // 0.7 .. 1.8
+  engine: number; // 0.7 .. 1.8
+  weapon: number; // 0.7 .. 1.8
+  accessory: number; // 0.7 .. 1.8
+}
+
+export interface ShipConfig {
+  hullId: number; // 0..5
+  cockpitId: number; // 0..5
+  wingsId: number; // 0..6
+  engineId: number; // 0..5
+  weaponId: number; // 0..5
+  accessoryId: number; // 0..5
+  scales: ShipPartScales;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  canopyColor: string;
+}
+
+export interface CaptainBonuses {
+  warpRangeBonus: number;
+  terraformingSpeedMult: number;
+  armorBonus: number;
+  maneuverBonus: number;
+  maxSquadSize: number;
+  energyBonus: number;
+}
+
+export interface ShipStatPercents {
+  speedPct: number; // 0..100
+  shieldPct: number;
+  energyPct: number;
+  warpPct: number;
+  weaponPct: number;
+  cargoPct: number;
+}
+
+export interface ShipComputedStats {
+  speed: number;
+  shield: number;
+  maxEnergy: number;
+  warpRange: number;
+  weaponPower: number;
+  cargoCapacity: number;
+  terraformingSpeed: number;
+  maxSquadSize: number;
+  buildCost: number;
+  percents: ShipStatPercents;
+}
+
+export interface CargoItem {
+  id: string;
+  kind: 'creature' | 'flora' | 'relic';
+  name: string;
+  biome: PlanetBiome;
+  color: string;
+  count: number;
+}
+
+export interface PlanetPOI {
+  id: string;
+  kind: 'ruins' | 'boss_lair' | 'enemy_base' | 'colony';
+  name: string;
+  lat: number;
+  lon: number;
+  cleared: boolean;
+  hp: number;
+  maxHp: number;
+}
+
+export interface PlanetSurfaceEntity {
+  id: string;
+  kind: 'creature' | 'flora' | 'relic' | 'turret';
+  name: string;
+  lat: number;
+  lon: number;
+  color: string;
+  collected: boolean;
+  hp: number;
+  maxHp: number;
+}
+
+export interface PlanetData {
+  id: string;
+  systemId: string;
+  name: string;
+  seed: number;
+  biome: PlanetBiome;
+  gravity: number;
+  skyColor: string;
+  questType: AdventureQuestType;
+  difficulty: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  orbitAngle: number;
+  radius: number;
+  hasRings: boolean;
+  ringColor: string;
+  owner: FactionOwner;
+  temperature: number;
+  atmosphere: number;
+  tScore: 0 | 1 | 2 | 3;
+  floraSlots: number;
+  creatureSlots: number;
+  colonyCount: number;
+  scanned: boolean;
+  conquered: boolean;
+  isHomeworld?: boolean;
+  pois: PlanetPOI[];
+  surfaceEntities: PlanetSurfaceEntity[];
+}
+
+export interface StarSystemData {
+  id: string;
+  name: string;
+  seed: number;
+  x: number;
+  y: number;
+  z: number;
+  starColor: string;
+  starSize: number;
+  owner: FactionOwner;
+  factionName: string;
+  planets: PlanetData[];
+}
+
+export interface SpaceSaveState {
+  version: number;
+  species: string;
+  diet: DietType;
+  appearance: CreatureAppearance;
+  /** Уровень персонажа и отряд из Игры 2 — сохраняются без обнуления */
+  heroLevel: number;
+  heroXp: number;
+  stats: CoreStats;
+  /** Прогрессия Корабля — всегда начинается с 1-го уровня и 400 очков сборки */
+  shipLevel: number;
+  shipXp: number;
+  shipBuildBonusPoints: number;
+  dnaPoints: number;
+  credits: number;
+  spaceportStage: 0 | 1 | 2 | 3;
+  squad: Stage2SquadTransfer[];
+  heroPartsSnapshot?: unknown[];
+  room?: string | null;
+  isHost?: boolean;
+  playerName?: string | null;
+  fromUrl?: string | null;
+  shipConfig: ShipConfig;
+  shipHullHp: number;
+  shipEnergy: number;
+  cargo: CargoItem[];
+  relics: string[];
+  galaxy: StarSystemData[];
+  currentSystemId: string;
+  currentPlanetId: string;
+  processedMissionIds: string[];
+  lastMode: SpaceGameMode;
+}
+
+// ============================================================================
+// UTF-8 безопасное Base64URL кодирование / декодирование
+// ============================================================================
+
+export function encodeBase64UrlUtf8(data: unknown): string {
+  const json = typeof data === 'string' ? data : JSON.stringify(data);
+  const bytes = new TextEncoder().encode(json);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  const base64 = btoa(binary);
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+export function decodeBase64UrlUtf8<T = unknown>(encoded: string): T {
+  const normalized = encoded.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const padded = normalized + '='.repeat(padLen);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const json = new TextDecoder().decode(bytes);
+  return JSON.parse(json) as T;
+}
+
+// ============================================================================
+// Каталог деталей корабля, цены в Очках Сборки и масштабирование
+// ============================================================================
+
+export interface ShipModuleOption {
+  id: number;
+  name: string;
+  desc: string;
+  tier: 1 | 2 | 3;
+  /** Базовая стоимость в очках сборки при размере 1.0x */
+  baseCost: number;
+  /** Сырые очки вклада в характеристики (при размере 1.0x) */
+  speed: number;
+  shield: number;
+  energy: number;
+  warp: number;
+  weapon: number;
+  cargo: number;
+}
+
+export const SHIP_STAT_MAX = {
+  speed: 220,
+  shield: 600,
+  energy: 600,
+  warp: 155,
+  weapon: 215,
+  cargo: 80,
+} as const;
+
+export const BASE_SHIP_BUILD_BUDGET = 400;
+export const BUDGET_PER_SHIP_LEVEL = 125;
+
+export const DEFAULT_PART_SCALES: ShipPartScales = {
+  hull: 1.0,
+  cockpit: 1.0,
+  wings: 1.0,
+  engine: 1.0,
+  weapon: 1.0,
+  accessory: 1.0,
+};
+
+export const SHIP_HULLS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Мини-капсула «Искра»',
+    desc: 'Сверхлёгкий каркас, минимум затрат бюджета',
+    tier: 1,
+    baseCost: 55,
+    speed: 18,
+    shield: 36,
+    energy: 32,
+    warp: 7,
+    weapon: 6,
+    cargo: 5,
+  },
+  {
+    id: 1,
+    name: 'Капсула «Звезда»',
+    desc: 'Сбалансированный округлый фюзеляж Spore',
+    tier: 1,
+    baseCost: 90,
+    speed: 16,
+    shield: 62,
+    energy: 50,
+    warp: 10,
+    weapon: 10,
+    cargo: 8,
+  },
+  {
+    id: 2,
+    name: 'Стрела-Перехватчик',
+    desc: 'Аэродинамичный скоростной корпус',
+    tier: 2,
+    baseCost: 135,
+    speed: 36,
+    shield: 44,
+    energy: 48,
+    warp: 15,
+    weapon: 18,
+    cargo: 6,
+  },
+  {
+    id: 3,
+    name: 'Бастион-Крейсер',
+    desc: 'Усиленная броня и объёмный грузовой отсек',
+    tier: 2,
+    baseCost: 160,
+    speed: 10,
+    shield: 118,
+    energy: 64,
+    warp: 9,
+    weapon: 22,
+    cargo: 15,
+  },
+  {
+    id: 4,
+    name: 'Био-Наутилус',
+    desc: 'Дисковидный научный корпус с резонатором',
+    tier: 2,
+    baseCost: 170,
+    speed: 19,
+    shield: 76,
+    energy: 106,
+    warp: 24,
+    weapon: 12,
+    cargo: 12,
+  },
+  {
+    id: 5,
+    name: 'Титан-Дредноут',
+    desc: 'Тяжёлый флагман с максимальной бронёй',
+    tier: 3,
+    baseCost: 265,
+    speed: 12,
+    shield: 195,
+    energy: 115,
+    warp: 16,
+    weapon: 42,
+    cargo: 20,
+  },
+];
+
+export const SHIP_COCKPITS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Малый купол',
+    desc: 'Экономичная обзорная кабина новичка',
+    tier: 1,
+    baseCost: 35,
+    speed: 6,
+    shield: 20,
+    energy: 22,
+    warp: 5,
+    weapon: 4,
+    cargo: 2,
+  },
+  {
+    id: 1,
+    name: 'Панорамный купол',
+    desc: 'Классический сферический колпак Spore',
+    tier: 1,
+    baseCost: 65,
+    speed: 9,
+    shield: 36,
+    energy: 40,
+    warp: 9,
+    weapon: 8,
+    cargo: 4,
+  },
+  {
+    id: 2,
+    name: 'Визор Пилота',
+    desc: 'Низкий боевой фонарь, +скорость и наведение',
+    tier: 2,
+    baseCost: 95,
+    speed: 20,
+    shield: 28,
+    energy: 36,
+    warp: 10,
+    weapon: 19,
+    cargo: 2,
+  },
+  {
+    id: 3,
+    name: 'Мостик Адмирала',
+    desc: 'Бронированная рубка с радаром',
+    tier: 2,
+    baseCost: 120,
+    speed: 6,
+    shield: 74,
+    energy: 54,
+    warp: 13,
+    weapon: 15,
+    cargo: 7,
+  },
+  {
+    id: 4,
+    name: 'Био-Сфера',
+    desc: 'Усиливает энергоядро и дальность варпа',
+    tier: 2,
+    baseCost: 135,
+    speed: 10,
+    shield: 42,
+    energy: 86,
+    warp: 20,
+    weapon: 10,
+    cargo: 5,
+  },
+  {
+    id: 5,
+    name: 'Квантовая Рубка',
+    desc: 'Элитный командный центр дальнего космоса',
+    tier: 3,
+    baseCost: 210,
+    speed: 18,
+    shield: 88,
+    energy: 98,
+    warp: 28,
+    weapon: 24,
+    cargo: 9,
+  },
+];
+
+export const SHIP_WINGS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Короткие закрылки',
+    desc: 'Минимальные стабилизаторы за низкую цену',
+    tier: 1,
+    baseCost: 35,
+    speed: 8,
+    shield: 14,
+    energy: 14,
+    warp: 4,
+    weapon: 5,
+    cargo: 2,
+  },
+  {
+    id: 1,
+    name: 'Стреловидные крылья',
+    desc: 'Уверенная манёвренность и баланс',
+    tier: 1,
+    baseCost: 65,
+    speed: 16,
+    shield: 28,
+    energy: 24,
+    warp: 6,
+    weapon: 11,
+    cargo: 4,
+  },
+  {
+    id: 2,
+    name: 'Двойные X-плавники',
+    desc: 'Высокая скорость виража и бортовые крепления',
+    tier: 2,
+    baseCost: 115,
+    speed: 28,
+    shield: 24,
+    energy: 30,
+    warp: 10,
+    weapon: 22,
+    cargo: 3,
+  },
+  {
+    id: 3,
+    name: 'Кольцевой стабилизатор',
+    desc: 'Мощное силовое кольцо вокруг корпуса',
+    tier: 2,
+    baseCost: 135,
+    speed: 12,
+    shield: 90,
+    energy: 52,
+    warp: 14,
+    weapon: 10,
+    cargo: 5,
+  },
+  {
+    id: 4,
+    name: 'Грузовые пилоны',
+    desc: 'Массивные контейнеры-крылья для трюма',
+    tier: 2,
+    baseCost: 125,
+    speed: 7,
+    shield: 62,
+    energy: 34,
+    warp: 8,
+    weapon: 16,
+    cargo: 16,
+  },
+  {
+    id: 5,
+    name: 'Солнечные паруса',
+    desc: 'Огромный запас энергии и дальний варп',
+    tier: 2,
+    baseCost: 145,
+    speed: 16,
+    shield: 32,
+    energy: 96,
+    warp: 22,
+    weapon: 8,
+    cargo: 6,
+  },
+  {
+    id: 6,
+    name: 'Крылья «Серафим»',
+    desc: 'Трёхсекционные элитные крылья флагмана',
+    tier: 3,
+    baseCost: 225,
+    speed: 34,
+    shield: 76,
+    energy: 84,
+    warp: 25,
+    weapon: 28,
+    cargo: 9,
+  },
+];
+
+export const SHIP_ENGINES: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Малый ионник',
+    desc: 'Компактный экономный двигатель Ур.1',
+    tier: 1,
+    baseCost: 40,
+    speed: 10,
+    shield: 8,
+    energy: 16,
+    warp: 7,
+    weapon: 0,
+    cargo: 0,
+  },
+  {
+    id: 1,
+    name: 'Сдвоенная плазма',
+    desc: 'Классические парные дюзы с ровной тягой',
+    tier: 1,
+    baseCost: 75,
+    speed: 19,
+    shield: 16,
+    energy: 28,
+    warp: 12,
+    weapon: 2,
+    cargo: 1,
+  },
+  {
+    id: 2,
+    name: 'Квадро-Форсаж',
+    desc: 'Четыре реактивных ускорителя для скорости',
+    tier: 2,
+    baseCost: 130,
+    speed: 38,
+    shield: 18,
+    energy: 30,
+    warp: 16,
+    weapon: 8,
+    cargo: 0,
+  },
+  {
+    id: 3,
+    name: 'Квантовая турбина',
+    desc: 'Сверхдальние гиперпрыжки между системами',
+    tier: 2,
+    baseCost: 145,
+    speed: 22,
+    shield: 24,
+    energy: 68,
+    warp: 32,
+    weapon: 2,
+    cargo: 3,
+  },
+  {
+    id: 4,
+    name: 'Грави-Ядро',
+    desc: 'Питает силовые щиты и вместительный трюм',
+    tier: 2,
+    baseCost: 135,
+    speed: 16,
+    shield: 68,
+    energy: 64,
+    warp: 18,
+    weapon: 4,
+    cargo: 8,
+  },
+  {
+    id: 5,
+    name: 'Привод Антиматерии',
+    desc: 'Предельная тяга и межгалактический варп',
+    tier: 3,
+    baseCost: 235,
+    speed: 44,
+    shield: 44,
+    energy: 92,
+    warp: 38,
+    weapon: 12,
+    cargo: 4,
+  },
+];
+
+export const SHIP_WEAPONS: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Базовый эмиттер',
+    desc: 'Простой лазер и луч захвата',
+    tier: 1,
+    baseCost: 35,
+    speed: 0,
+    shield: 6,
+    energy: 10,
+    warp: 0,
+    weapon: 14,
+    cargo: 2,
+  },
+  {
+    id: 1,
+    name: 'Импульсный лазер',
+    desc: 'Надёжный универсальный орудийный блок',
+    tier: 1,
+    baseCost: 70,
+    speed: 0,
+    shield: 12,
+    energy: 18,
+    warp: 2,
+    weapon: 28,
+    cargo: 3,
+  },
+  {
+    id: 2,
+    name: 'Спаренные плазмаганы',
+    desc: 'Высокий урон по турелям и вражеским базам',
+    tier: 2,
+    baseCost: 135,
+    speed: -2,
+    shield: 18,
+    energy: 16,
+    warp: 0,
+    weapon: 58,
+    cargo: 1,
+  },
+  {
+    id: 3,
+    name: 'Грави-Захват МК-II',
+    desc: 'Усиленный луч захвата и большой трюм',
+    tier: 2,
+    baseCost: 115,
+    speed: 2,
+    shield: 28,
+    energy: 36,
+    warp: 4,
+    weapon: 22,
+    cargo: 14,
+  },
+  {
+    id: 4,
+    name: 'Кристальная пушка',
+    desc: 'Фокусированный луч + энергорегенерация',
+    tier: 2,
+    baseCost: 150,
+    speed: 2,
+    shield: 32,
+    energy: 58,
+    warp: 8,
+    weapon: 48,
+    cargo: 5,
+  },
+  {
+    id: 5,
+    name: 'Орбитальная «Нова»',
+    desc: 'Тяжёлая плазменная установка дредноута',
+    tier: 3,
+    baseCost: 230,
+    speed: -4,
+    shield: 36,
+    energy: 42,
+    warp: 4,
+    weapon: 88,
+    cargo: 4,
+  },
+];
+
+export const SHIP_ACCESSORIES: ShipModuleOption[] = [
+  {
+    id: 0,
+    name: 'Без обвеса',
+    desc: 'Свободный слот — экономия очков бюджета',
+    tier: 1,
+    baseCost: 0,
+    speed: 0,
+    shield: 0,
+    energy: 0,
+    warp: 0,
+    weapon: 0,
+    cargo: 0,
+  },
+  {
+    id: 1,
+    name: 'Сенсорный шпиль',
+    desc: 'Дальняя разведка и +дальность варпа',
+    tier: 1,
+    baseCost: 60,
+    speed: 4,
+    shield: 10,
+    energy: 32,
+    warp: 14,
+    weapon: 4,
+    cargo: 2,
+  },
+  {
+    id: 2,
+    name: 'Генератор щита',
+    desc: 'Дополнительный силовой барьер корпуса',
+    tier: 2,
+    baseCost: 105,
+    speed: -2,
+    shield: 84,
+    energy: 26,
+    warp: 2,
+    weapon: 0,
+    cargo: 2,
+  },
+  {
+    id: 3,
+    name: 'Грузовые контейнеры',
+    desc: 'Подвесные отсеки для флоры и фауны',
+    tier: 2,
+    baseCost: 90,
+    speed: -3,
+    shield: 28,
+    energy: 14,
+    warp: 0,
+    weapon: 0,
+    cargo: 15,
+  },
+  {
+    id: 4,
+    name: 'Плазменный реактор',
+    desc: 'Мощное дополнительное энергоядро',
+    tier: 2,
+    baseCost: 110,
+    speed: 6,
+    shield: 18,
+    energy: 86,
+    warp: 12,
+    weapon: 6,
+    cargo: 0,
+  },
+  {
+    id: 5,
+    name: 'Бортовые турели',
+    desc: 'Автоматические пушки прикрытия по бокам',
+    tier: 3,
+    baseCost: 165,
+    speed: -2,
+    shield: 36,
+    energy: 24,
+    warp: 2,
+    weapon: 52,
+    cargo: 2,
+  },
+];
+
+export const SPACEPORT_STAGES = [
+  {
+    stage: 1 as const,
+    title: 'Стартовый стол',
+    desc: 'Укреплённая пусковая площадка с гравитационным кольцом',
+    cost: 400,
+  },
+  {
+    stage: 2 as const,
+    title: 'Башня связи и ангар',
+    desc: 'Орбитальный радар, центр управления и сборочный цех',
+    cost: 600,
+  },
+  {
+    stage: 3 as const,
+    title: 'Заправка и запуск ангара',
+    desc: 'Заполнение топливных баков и активация Редактора корабля',
+    cost: 800,
+  },
+];
+
+export function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export function normalizeShipConfig(raw: Partial<ShipConfig> | undefined, appearance?: CreatureAppearance): ShipConfig {
+  const scales: ShipPartScales = {
+    hull: clamp(raw?.scales?.hull ?? 1.0, 0.7, 1.8),
+    cockpit: clamp(raw?.scales?.cockpit ?? 1.0, 0.7, 1.8),
+    wings: clamp(raw?.scales?.wings ?? 1.0, 0.7, 1.8),
+    engine: clamp(raw?.scales?.engine ?? 1.0, 0.7, 1.8),
+    weapon: clamp(raw?.scales?.weapon ?? 1.0, 0.7, 1.8),
+    accessory: clamp(raw?.scales?.accessory ?? 1.0, 0.7, 1.8),
+  };
+  return {
+    hullId: clamp(raw?.hullId ?? 1, 0, SHIP_HULLS.length - 1),
+    cockpitId: clamp(raw?.cockpitId ?? 1, 0, SHIP_COCKPITS.length - 1),
+    wingsId: clamp(raw?.wingsId ?? 1, 0, SHIP_WINGS.length - 1),
+    engineId: clamp(raw?.engineId ?? 1, 0, SHIP_ENGINES.length - 1),
+    weaponId: clamp(raw?.weaponId ?? 1, 0, SHIP_WEAPONS.length - 1),
+    accessoryId: clamp(raw?.accessoryId ?? 0, 0, SHIP_ACCESSORIES.length - 1),
+    scales,
+    primaryColor: raw?.primaryColor || appearance?.primaryColor || '#E87A30',
+    secondaryColor: raw?.secondaryColor || appearance?.secondaryColor || '#F5C242',
+    accentColor: raw?.accentColor || appearance?.patternColor || '#48BFE3',
+    canopyColor: raw?.canopyColor || '#56CFE1',
+  };
+}
+
+/** Возвращает доступный лимит очков строительства корабля */
+export function getShipBuildBudget(shipLevel: number, bonusPoints = 0): number {
+  const lvl = Math.max(1, Math.floor(shipLevel || 1));
+  return BASE_SHIP_BUILD_BUDGET + (lvl - 1) * BUDGET_PER_SHIP_LEVEL + Math.max(0, bonusPoints || 0);
+}
+
+/** Сколько опыта корабля нужно для следующего уровня корабля */
+export function getShipXpToNextLevel(shipLevel: number): number {
+  const lvl = Math.max(1, Math.floor(shipLevel || 1));
+  return 250 + (lvl - 1) * 150;
+}
+
+/** Начисляет опыт кораблю (поднимает уровень корабля с 1-го и расширяет бюджет сборки) */
+export function grantShipProgress(
+  save: SpaceSaveState,
+  xpGain: number,
+  bonusBuildPoints = 0,
+): { nextSave: SpaceSaveState; leveledUp: boolean } {
+  let shipLevel = Math.max(1, save.shipLevel || 1);
+  let shipXp = (save.shipXp || 0) + Math.max(0, xpGain);
+  let leveledUp = false;
+
+  while (shipXp >= getShipXpToNextLevel(shipLevel)) {
+    shipXp -= getShipXpToNextLevel(shipLevel);
+    shipLevel += 1;
+    leveledUp = true;
+  }
+
+  return {
+    leveledUp,
+    nextSave: {
+      ...save,
+      shipLevel,
+      shipXp,
+      shipBuildBonusPoints: (save.shipBuildBonusPoints || 0) + Math.max(0, bonusBuildPoints),
+    },
+  };
+}
+
+/**
+ * Расчёт стоимости одного модуля в очках сборки с учётом его размера (scale 0.7..1.8).
+ * Больший размер стоит дороже (квадратично-плавный рост), меньший — экономит бюджет!
+ */
+export function computeModuleCost(option: ShipModuleOption, scale: number): number {
+  if (option.baseCost <= 0) return 0;
+  const s = clamp(scale, 0.7, 1.8);
+  // При 1.0x -> 1.0, при 0.7x -> ~0.62, при 1.5x -> ~1.72, при 1.8x -> ~2.25
+  const mult = Math.pow(s, 1.38);
+  return Math.round(option.baseCost * mult);
+}
+
+/** Множитель характеристик от размера детали (при 1.0 -> 1.0, при 1.8 -> 1.68, при 0.7 -> 0.745) */
+export function computeScaleStatMultiplier(scale: number): number {
+  const s = clamp(scale, 0.7, 1.8);
+  return 0.15 + s * 0.85;
+}
+
+export function computeCaptainBonuses(stats: CoreStats): CaptainBonuses {
+  const intellect = Math.max(0, stats.intellect || 0);
+  const physique = Math.max(0, stats.physique || 0);
+  const agility = Math.max(0, stats.agility || 0);
+  const leadership = Math.max(0, stats.leadership || 0);
+  const stamina = Math.max(0, stats.stamina || 0);
+
+  return {
+    // Умеренные пассивные бонусы капитана из Игры 2, чтобы на 1-м уровне корабля статы оставались в рамках ~30%
+    warpRangeBonus: Math.round(intellect * 0.14),
+    terraformingSpeedMult: Number((1 + Math.min(1.1, intellect * 0.015)).toFixed(2)),
+    armorBonus: Math.round(physique * 0.55),
+    maneuverBonus: Math.round(agility * 0.18),
+    maxSquadSize: Math.min(10, Math.max(4, 4 + Math.floor(leadership / 10))),
+    energyBonus: Math.round(stamina * 0.4),
+  };
+}
+
+export function computeShipStats(rawConfig: ShipConfig, stats: CoreStats): ShipComputedStats {
+  const config = normalizeShipConfig(rawConfig);
+  const hull = SHIP_HULLS[config.hullId] ?? SHIP_HULLS[0];
+  const cockpit = SHIP_COCKPITS[config.cockpitId] ?? SHIP_COCKPITS[0];
+  const wings = SHIP_WINGS[config.wingsId] ?? SHIP_WINGS[0];
+  const engine = SHIP_ENGINES[config.engineId] ?? SHIP_ENGINES[0];
+  const weapon = SHIP_WEAPONS[config.weaponId] ?? SHIP_WEAPONS[0];
+  const acc = SHIP_ACCESSORIES[config.accessoryId] ?? SHIP_ACCESSORIES[0];
+  const cap = computeCaptainBonuses(stats);
+
+  const parts: { opt: ShipModuleOption; scale: number; key: keyof ShipPartScales }[] = [
+    { opt: hull, scale: config.scales.hull, key: 'hull' },
+    { opt: cockpit, scale: config.scales.cockpit, key: 'cockpit' },
+    { opt: wings, scale: config.scales.wings, key: 'wings' },
+    { opt: engine, scale: config.scales.engine, key: 'engine' },
+    { opt: weapon, scale: config.scales.weapon, key: 'weapon' },
+    { opt: acc, scale: config.scales.accessory, key: 'accessory' },
+  ];
+
+  let buildCost = 0;
+  let speedRaw = 2 + cap.maneuverBonus * 0.25;
+  let shieldRaw = 6 + cap.armorBonus * 0.35;
+  let energyRaw = 8 + cap.energyBonus * 0.35;
+  let warpRaw = 4 + cap.warpRangeBonus * 0.35;
+  let weaponRaw = 2;
+  let cargoRaw = 2;
+
+  for (const p of parts) {
+    buildCost += computeModuleCost(p.opt, p.scale);
+    const m = computeScaleStatMultiplier(p.scale);
+
+    // Огромный корпус тяжелее, поэтому скорость от размера корпуса чуть снижается, а щит и трюм растут сильнее
+    if (p.key === 'hull') {
+      const hullMassPenalty = Math.max(0.65, 1.25 - p.scale * 0.25);
+      speedRaw += p.opt.speed * hullMassPenalty;
+      shieldRaw += p.opt.shield * (m * 1.08);
+      cargoRaw += p.opt.cargo * (m * 1.12);
+    } else {
+      speedRaw += p.opt.speed * m;
+      shieldRaw += p.opt.shield * m;
+      cargoRaw += p.opt.cargo * m;
+    }
+
+    energyRaw += p.opt.energy * m;
+    warpRaw += p.opt.warp * m;
+    weaponRaw += p.opt.weapon * m;
+  }
+
+  const speed = clamp(Math.round(speedRaw), 10, SHIP_STAT_MAX.speed);
+  const shield = clamp(Math.round(shieldRaw), 30, SHIP_STAT_MAX.shield);
+  const maxEnergy = clamp(Math.round(energyRaw), 40, SHIP_STAT_MAX.energy);
+  const warpRange = clamp(Math.round(warpRaw), 10, SHIP_STAT_MAX.warp);
+  const weaponPower = clamp(Math.round(weaponRaw), 8, SHIP_STAT_MAX.weapon);
+  const cargoCapacity = clamp(Math.round(cargoRaw), 4, SHIP_STAT_MAX.cargo);
+
+  return {
+    speed,
+    shield,
+    maxEnergy,
+    warpRange,
+    weaponPower,
+    cargoCapacity,
+    terraformingSpeed: cap.terraformingSpeedMult,
+    maxSquadSize: cap.maxSquadSize,
+    buildCost,
+    percents: {
+      speedPct: Math.min(100, Math.round((speed / SHIP_STAT_MAX.speed) * 100)),
+      shieldPct: Math.min(100, Math.round((shield / SHIP_STAT_MAX.shield) * 100)),
+      energyPct: Math.min(100, Math.round((maxEnergy / SHIP_STAT_MAX.energy) * 100)),
+      warpPct: Math.min(100, Math.round((warpRange / SHIP_STAT_MAX.warp) * 100)),
+      weaponPct: Math.min(100, Math.round((weaponPower / SHIP_STAT_MAX.weapon) * 100)),
+      cargoPct: Math.min(100, Math.round((cargoCapacity / SHIP_STAT_MAX.cargo) * 100)),
+    },
+  };
+}
+
+export function computeClimateRing(temperature: number, atmosphere: number): 0 | 1 | 2 | 3 {
+  const dist = Math.hypot(temperature, atmosphere);
+  if (dist <= 0.28) return 3;
+  if (dist <= 0.58) return 2;
+  if (dist <= 0.88) return 1;
+  return 0;
+}
+
+export function computePlanetTScore(
+  temperature: number,
+  atmosphere: number,
+  floraSlots: number,
+  creatureSlots: number,
+): 0 | 1 | 2 | 3 {
+  const ring = computeClimateRing(temperature, atmosphere);
+  if (ring === 0) return 0;
+  const ecoLevel = Math.min(3, Math.floor((floraSlots + creatureSlots + 1) / 2));
+  if (ring === 1) return 1;
+  if (ring === 2) return ecoLevel >= 1 ? 2 : 1;
+  return ecoLevel >= 2 ? 3 : ecoLevel >= 1 ? 2 : 1;
+}
+
+/** Стартовая конфигурация корабля Ур.1 (укладывается в 400 очков, ~28-30% от макс. характеристик) */
+export function createShipConfigFromAppearance(appearance: CreatureAppearance): ShipConfig {
+  return {
+    hullId: 1, // Капсула «Звезда» (90)
+    cockpitId: 1, // Панорамный купол (65)
+    wingsId: 1, // Стреловидные крылья (65)
+    engineId: 1, // Сдвоенная плазма (75)
+    weaponId: 1, // Импульсный лазер (70)
+    accessoryId: 0, // Без обвеса (0) -> Итого 365 / 400 очков!
+    scales: { ...DEFAULT_PART_SCALES },
+    primaryColor: appearance.primaryColor || '#E87A30',
+    secondaryColor: appearance.secondaryColor || '#F5C242',
+    accentColor: appearance.patternColor || '#48BFE3',
+    canopyColor: '#56CFE1',
+  };
+}
+
+export function applyStage2PayloadToSave(
+  payload: Stage2ToSpacePayload,
+  baseGalaxy: StarSystemData[],
+  existingSave: SpaceSaveState | null,
+): SpaceSaveState {
+  const startingCredits = Math.max(
+    1800,
+    Math.round((payload.dnaPoints || 0) * 1.2 + (payload.pearls || 0) * 15),
+  );
+  const rawShipConfig =
+    existingSave?.shipConfig ?? createShipConfigFromAppearance(payload.appearance);
+  const syncedShipConfig: ShipConfig = normalizeShipConfig(
+    {
+      ...rawShipConfig,
+      primaryColor: payload.appearance.primaryColor || rawShipConfig.primaryColor,
+      secondaryColor: payload.appearance.secondaryColor || rawShipConfig.secondaryColor,
+      accentColor: payload.appearance.patternColor || rawShipConfig.accentColor,
+    },
+    payload.appearance,
+  );
+  const computed = computeShipStats(syncedShipConfig, payload.stats);
+
+  const galaxy = existingSave?.galaxy?.length ? existingSave.galaxy : baseGalaxy;
+  const homeSystem = galaxy[0];
+  const homePlanet = homeSystem.planets[0];
+
+  const normalizedSquad: Stage2SquadTransfer[] = (payload.squad || []).map((member, idx, arr) => {
+    const hasCommander = arr.some((m) => m.isCommander);
+    return {
+      ...member,
+      isCommander: hasCommander ? Boolean(member.isCommander) : idx === 0,
+    };
+  });
+
+  return {
+    version: 2,
+    species: payload.species || 'Звёздный Пионер',
+    diet: payload.diet || 'omnivore',
+    appearance: payload.appearance,
+    heroLevel: payload.heroLevel || 15,
+    heroXp: existingSave?.heroXp ?? 0,
+    stats: payload.stats,
+    shipLevel: existingSave?.shipLevel ?? 1,
+    shipXp: existingSave?.shipXp ?? 0,
+    shipBuildBonusPoints: existingSave?.shipBuildBonusPoints ?? 0,
+    dnaPoints: payload.dnaPoints || 0,
+    credits: existingSave ? Math.max(existingSave.credits, startingCredits) : startingCredits,
+    spaceportStage: existingSave?.spaceportStage ?? 0,
+    squad: normalizedSquad,
+    heroPartsSnapshot: payload.heroPartsSnapshot,
+    room: payload.room ?? null,
+    isHost: payload.isHost ?? false,
+    playerName: payload.playerName ?? null,
+    fromUrl: payload.fromUrl ?? null,
+    shipConfig: syncedShipConfig,
+    shipHullHp: computed.shield,
+    shipEnergy: computed.maxEnergy,
+    cargo: existingSave?.cargo ?? [
+      {
+        id: 'starter-flora-1',
+        kind: 'flora',
+        name: 'Береговой росток',
+        biome: 'lush',
+        color: '#54B878',
+        count: 3,
+      },
+      {
+        id: 'starter-creature-1',
+        kind: 'creature',
+        name: 'Малый рифовик',
+        biome: 'lush',
+        color: payload.appearance.primaryColor || '#E87A30',
+        count: 2,
+      },
+    ],
+    relics: existingSave?.relics ?? [],
+    galaxy,
+    currentSystemId: homeSystem.id,
+    currentPlanetId: homePlanet.id,
+    processedMissionIds: existingSave?.processedMissionIds ?? [],
+    lastMode: 'spaceport',
+  };
+}
+
+export function applyAdventureResultToSave(
+  save: SpaceSaveState,
+  result: AdventureToSpaceResult,
+): { nextSave: SpaceSaveState; applied: boolean; planetName: string } {
+  if (save.processedMissionIds.includes(result.missionInstanceId)) {
+    const existingPlanet = findPlanetInGalaxy(save.galaxy, result.planetId);
+    return {
+      nextSave: save,
+      applied: false,
+      planetName: existingPlanet?.planet.name ?? 'Неизвестная планета',
+    };
+  }
+
+  const found = findPlanetInGalaxy(save.galaxy, result.planetId);
+  const planetName = found?.planet.name ?? 'Неизвестная планета';
+
+  const nextCargo: CargoItem[] = save.cargo.map((c) => ({ ...c }));
+  for (const creatureName of result.capturedCreatures || []) {
+    const existing = nextCargo.find((c) => c.kind === 'creature' && c.name === creatureName);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      nextCargo.push({
+        id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'creature',
+        name: creatureName,
+        biome: found?.planet.biome ?? 'lush',
+        color: '#F5C242',
+        count: 1,
+      });
+    }
+  }
+
+  const nextRelics = [...save.relics, ...(result.relics || [])];
+
+  const nextGalaxy: StarSystemData[] = save.galaxy.map((sys) => {
+    const hasPlanet = sys.planets.some((p) => p.id === result.planetId);
+    if (!hasPlanet) return sys;
+
+    const updatedPlanets = sys.planets.map((p) => {
+      if (p.id !== result.planetId) return p;
+      const conquered = p.conquered || Boolean(result.planetConquered);
+      return {
+        ...p,
+        conquered,
+        scanned: true,
+        owner: conquered ? ('player' as const) : p.owner,
+        colonyCount: conquered ? Math.max(1, p.colonyCount) : p.colonyCount,
+        pois: p.pois.map((poi) =>
+          result.status === 'victory' ? { ...poi, cleared: true } : poi,
+        ),
+      };
+    });
+
+    const allOwnedOrWild = updatedPlanets.some((p) => p.owner === 'player');
+    return {
+      ...sys,
+      owner: result.planetConquered && allOwnedOrWild ? ('player' as const) : sys.owner,
+      factionName:
+        result.planetConquered && allOwnedOrWild ? `Империя ${save.species}` : sys.factionName,
+      planets: updatedPlanets,
+    };
+  });
+
+  // Опыт персонажа (сохранения Игры 2) + Опыт и очки строительства Корабля!
+  const totalXp = save.heroXp + Math.max(0, result.xpGained || 0);
+  const levelUps = Math.floor(totalXp / 1000);
+  const nextLevel = save.heroLevel + levelUps;
+  const remainderXp = totalXp % 1000;
+
+  const shipXpGain = result.status === 'victory' ? 180 + (result.planetConquered ? 100 : 0) : 60;
+  const shipBonusBuild = result.status === 'victory' ? 50 + (result.relics?.length || 0) * 20 : 15;
+
+  const nextSquad =
+    result.squadSurvivors && result.squadSurvivors.length > 0
+      ? result.squadSurvivors
+      : save.squad;
+
+  const intermediate: SpaceSaveState = {
+    ...save,
+    heroLevel: nextLevel,
+    heroXp: remainderXp,
+    dnaPoints: save.dnaPoints + Math.max(0, result.dnaLoot || 0),
+    credits: save.credits + Math.max(0, result.creditsLoot || 0),
+    relics: nextRelics,
+    cargo: nextCargo,
+    squad: nextSquad,
+    galaxy: nextGalaxy,
+    currentSystemId: found?.system.id ?? save.currentSystemId,
+    currentPlanetId: found?.planet.id ?? save.currentPlanetId,
+    processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+    lastMode: 'planet_flight',
+  };
+
+  const { nextSave } = grantShipProgress(intermediate, shipXpGain, shipBonusBuild);
+  return { nextSave, applied: true, planetName };
+}
+
+export function findPlanetInGalaxy(
+  galaxy: StarSystemData[],
+  planetId: string,
+): { system: StarSystemData; planet: PlanetData } | null {
+  for (const system of galaxy) {
+    const planet = system.planets.find((p) => p.id === planetId);
+    if (planet) return { system, planet };
+  }
+  return null;
+}
+
+export function getSquadRoleLabel(role: SquadClass): string {
+  switch (role) {
+    case 'infantry':
+      return 'Пехотинец';
+    case 'archer':
+      return 'Стрелок';
+    case 'gatherer':
+      return 'Собиратель';
+    case 'guardian':
+      return 'Страж';
+    case 'flier':
+      return 'Летун';
+    default:
+      return 'Боец';
+  }
+}
+
+export function getDietLabel(diet: DietType): string {
+  switch (diet) {
+    case 'carnivore':
+      return 'Хищник';
+    case 'herbivore':
+      return 'Травоядный';
+    case 'omnivore':
+      return 'Всеядный';
+  }
+}
