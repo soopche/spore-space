@@ -20,6 +20,7 @@ import { generateGalaxy } from './core/galaxyGenerator';
 import {
   ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
+  DNA_PER_MONEY,
   FUEL_TANK_LEVELS,
   LASER_LEVELS,
   MISSILE_LEVELS,
@@ -164,7 +165,7 @@ export default function App() {
       setMode('planet_flight');
       setScreen('playing');
       notify(
-        `Добро пожаловать в Космическую Эру, «${imported.species}»! Запас ДНК (${imported.stage2DnaReserve}) сохранён (50 ДНК = 1 Деньги).`,
+        `Добро пожаловать в Космическую Эру, «${imported.species}»! Запас ДНК (${imported.stage2DnaReserve}) сохранён (${DNA_PER_MONEY} ДНК = 1 Деньги).`,
       );
       return;
     }
@@ -399,7 +400,7 @@ export default function App() {
         if (!prev) return prev;
         const res = convertStage2DnaToMoney(prev.stage2DnaReserve, prev.money, requestedDna);
         if (res.convertedDna <= 0) {
-          notify('Для обмена нужно минимум 50 ДНК (50 ДНК = 1 Деньги).');
+          notify(`Для обмена нужно минимум ${DNA_PER_MONEY} ДНК (${DNA_PER_MONEY} ДНК = 1 Деньги).`);
           return prev;
         }
         notify(`Обменено ${res.convertedDna} ДНК → +${res.moneyGained} Денег!`);
@@ -1015,7 +1016,10 @@ export default function App() {
     setSave((prev) => {
       if (!prev) return prev;
       const existingIdx = prev.cargo.findIndex(
-        (c) => c.kind === item.kind && c.name === item.name,
+        (c) =>
+          c.kind === item.kind &&
+          c.name === item.name &&
+          (c.speciesType ?? '') === (item.speciesType ?? ''),
       );
       if (existingIdx >= 0) {
         const nextCargo = prev.cargo.map((c, idx) =>
@@ -1038,13 +1042,14 @@ export default function App() {
   }, []);
 
   const handleConsumeCargo = useCallback(
-    (preferredKind?: 'flora' | 'creature'): CargoItem | null => {
+    (cargoId?: string): CargoItem | null => {
       if (!save) return null;
+      const isDeployable = (c: CargoItem) =>
+        (c.kind === 'flora' || c.kind === 'creature' || c.kind === 'native') && c.count > 0;
       const target =
-        (preferredKind
-          ? save.cargo.find((c) => c.kind === preferredKind && c.count > 0)
-          : save.cargo.find((c) => (c.kind === 'flora' || c.kind === 'creature') && c.count > 0)) ??
-        null;
+        (cargoId
+          ? save.cargo.find((c) => c.id === cargoId && isDeployable(c))
+          : save.cargo.find((c) => isDeployable(c))) ?? null;
       if (!target) return null;
 
       setSave((prev) => {
@@ -1183,7 +1188,7 @@ export default function App() {
       const nextDna = prev.stage2DnaReserve + 500;
       return { ...prev, stage2DnaReserve: nextDna, dnaPoints: nextDna };
     });
-    notify('Dev: начислено +500 ДНК в запас (50 ДНК = 1 Деньги).');
+    notify(`Dev: начислено +500 ДНК в запас (${DNA_PER_MONEY} ДНК = 1 Деньги).`);
   }, [notify]);
 
   const handleDevResetAllWars = useCallback(() => {

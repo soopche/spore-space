@@ -68,11 +68,11 @@ function fbm(u: number, v: number, seed: number): number {
 
 /**
  * Генерирует процедурную equirectangular CanvasTexture планеты.
- * При повышении tScore (T0 -> T3) текстура плавно оживает:
- * появляются чистые океаны, сочные зелёные материки и лёгкие облака!
+ * Плавные промежуточные визуальные стадии реагируют как на температуру, так и на атмосферу
+ * (дополнительные циклы изменений рельефа, льда, океанов, лавы, озеленения и облачности).
  */
 export function createPlanetCanvasTexture(
-  planet: Pick<PlanetData, 'seed' | 'biome' | 'tScore' | 'temperature'>,
+  planet: Pick<PlanetData, 'seed' | 'biome' | 'tScore' | 'temperature' | 'atmosphere'>,
   width = 512,
   height = 256,
   maxAnisotropy = 4,
@@ -87,25 +87,88 @@ export function createPlanetCanvasTexture(
   const meta = BIOME_META[planet.biome as PlanetBiome];
   const lushMeta = BIOME_META.lush;
 
-  // Коэффициент озеленения от терраформинга (0 для T0, 0.35 для T1, 0.7 для T2, 0.92 для T3)
-  const terraBlend =
+  const temp = Math.max(-1, Math.min(1, planet.temperature ?? 0));
+  const atmo = Math.max(-1, Math.min(1, planet.atmosphere ?? 0));
+
+  // Непрерывная близость к зоне жизни (0..1) — даёт плавные промежуточные стадии ДО смены T-индекса!
+  const climateDist = Math.hypot(temp, atmo);
+  const climateHabitability = Math.max(0, Math.min(1, 1 - climateDist / 1.18));
+
+  // Факторы экстремумов температуры (0..1)
+  const coldFactor = Math.max(0, Math.min(1, (-temp - 0.12) / 0.88));
+  const heatFactor = Math.max(0, Math.min(1, (temp - 0.16) / 0.84));
+  const magmaFactor = Math.max(0, Math.min(1, (temp - 0.52) / 0.48));
+
+  // Факторы атмосферы: вакуум (сухая корка) и плотная атмосфера (океаны и облака)
+  const vacuumFactor = Math.max(0, Math.min(1, (-atmo - 0.18) / 0.82));
+  const denseAtmoFactor = Math.max(0, Math.min(1, (atmo - 0.18) / 0.82));
+
+  // Коэффициент озеленения: плавно складывается из T-индекса И текущего климата (temp + atmo)
+  const tScoreBlend =
     planet.biome === 'lush'
       ? Math.max(0.25, planet.tScore / 3)
       : planet.tScore === 0
         ? 0
         : planet.tScore === 1
-          ? 0.32
+          ? 0.34
           : planet.tScore === 2
-            ? 0.65
-            : 0.9;
+            ? 0.68
+            : 0.94;
+  const lushLiveFactor = Math.max(
+    tScoreBlend,
+    climateHabitability * 0.84 * (1 - vacuumFactor * 0.65) * (1 - heatFactor * 0.6) * (1 - coldFactor * 0.6),
+  );
 
-  const oceanRgb = lerpColorHex(meta.oceanColor, lushMeta.oceanColor, terraBlend);
-  const landLowRgb = lerpColorHex(meta.landLow, lushMeta.landLow, terraBlend);
-  const landHighRgb = lerpColorHex(meta.landHigh, lushMeta.landHigh, terraBlend);
-  const mountainRgb = lerpColorHex(meta.mountainColor, '#9BA5A8', terraBlend * 0.5);
+  // Базовые цвета с плавным смешиванием к цветущему биома
+  let oceanRgb = lerpColorHex(meta.oceanColor, lushMeta.oceanColor, lushLiveFactor);
+  let landLowRgb = lerpColorHex(meta.landLow, lushMeta.landLow, lushLiveFactor);
+  let landHighRgb = lerpColorHex(meta.landHigh, lushMeta.landHigh, lushLiveFactor);
+  let mountainRgb = lerpColorHex(meta.mountainColor, '#8FA3A8', lushLiveFactor * 0.55);
 
-  const seaLevel = 0.37 - terraBlend * 0.03;
-  const iceThreshold = planet.temperature < -0.25 ? 0.65 : 0.86;
+  const mixRgb = (
+    a: [number, number, number],
+    b: [number, number, number],
+    k: number,
+  ): [number, number, number] => {
+    const t = Math.max(0, Math.min(1, k));
+    return [
+      Math.round(a[0] + (b[0] - a[0]) * t),
+      Math.round(a[1] + (b[1] - a[1]) * t),
+      Math.round(a[2] + (b[2] - a[2]) * t),
+    ];
+  };
+
+  // Температурные переходы (лёд/иней на холоде, выжженные пески и базальт в жаре)
+  if (coldFactor > 0.01) {
+    oceanRgb = mixRgb(oceanRgb, [152, 206, 236], coldFactor * 0.72);
+    landLowRgb = mixRgb(landLowRgb, [186, 218, 236], coldFactor * 0.68);
+    landHighRgb = mixRgb(landHighRgb, [224, 240, 250], coldFactor * 0.78);
+    mountainRgb = mixRgb(mountainRgb, [238, 248, 255], coldFactor * 0.85);
+  }
+  if (heatFactor > 0.01) {
+    oceanRgb = mixRgb(oceanRgb, [186, 86, 36], heatFactor * 0.78);
+    landLowRgb = mixRgb(landLowRgb, [196, 114, 58], heatFactor * 0.72);
+    landHighRgb = mixRgb(landHighRgb, [146, 72, 44], heatFactor * 0.76);
+    mountainRgb = mixRgb(mountainRgb, [78, 42, 36], heatFactor * 0.72);
+  }
+  // Вакуум подсушивает и делает поверхность пыльно-каменистой; плотная атмосфера даёт сине-изумрудный тон
+  if (vacuumFactor > 0.01) {
+    oceanRgb = mixRgb(oceanRgb, [92, 86, 82], vacuumFactor * 0.72);
+    landLowRgb = mixRgb(landLowRgb, [132, 122, 114], vacuumFactor * 0.55);
+    landHighRgb = mixRgb(landHighRgb, [112, 102, 96], vacuumFactor * 0.5);
+  }
+  if (denseAtmoFactor > 0.01) {
+    oceanRgb = mixRgb(oceanRgb, [44, 152, 188], denseAtmoFactor * 0.42);
+    landLowRgb = mixRgb(landLowRgb, [74, 156, 134], denseAtmoFactor * 0.28 * (1 - heatFactor));
+  }
+
+  // Уровень моря плавно растёт при появлении атмосферы и пересыхает в вакууме/жаре
+  const seaLevel = Math.max(
+    0.14,
+    Math.min(0.46, 0.35 + atmo * 0.09 - vacuumFactor * 0.09 - heatFactor * 0.06 + lushLiveFactor * 0.03),
+  );
+  // Полярные шапки плавно сползают к экватору при охлаждении и тают при нагреве
+  const iceThreshold = Math.max(0.24, Math.min(1.08, 0.86 - coldFactor * 0.56 + heatFactor * 0.25));
 
   for (let y = 0; y < height; y++) {
     const v = y / height;
@@ -120,29 +183,46 @@ export function createPlanetCanvasTexture(
       let g: number;
       let b: number;
 
-      if (poleFactor > iceThreshold - n * 0.12) {
-        // Полярные шапки
-        r = 228;
-        g = 242;
-        b = 250;
+      if (poleFactor > iceThreshold - n * 0.14) {
+        // Полярные шапки и ледники
+        const iceShade = 0.92 + n * 0.1;
+        r = Math.min(255, Math.round(226 * iceShade));
+        g = Math.min(255, Math.round(242 * iceShade));
+        b = Math.min(255, Math.round(252 * iceShade));
       } else if (n < seaLevel - 0.04) {
-        const depth = n / Math.max(0.01, seaLevel);
-        const shade = 0.68 + depth * 0.38;
-        r = Math.min(255, Math.round(oceanRgb[0] * shade));
-        g = Math.min(255, Math.round(oceanRgb[1] * shade));
-        b = Math.min(255, Math.round(oceanRgb[2] * shade));
+        if (magmaFactor > 0.12 && n < seaLevel - 0.08 + magmaFactor * 0.05) {
+          // Раскалённые магмовые трещины на перегретых планетах
+          const glow = Math.min(1, (seaLevel - n) * 4.2) * magmaFactor;
+          r = Math.min(255, Math.round(oceanRgb[0] * (1 - glow) + 255 * glow));
+          g = Math.min(255, Math.round(oceanRgb[1] * (1 - glow) + 128 * glow));
+          b = Math.min(255, Math.round(oceanRgb[2] * (1 - glow) + 32 * glow));
+        } else {
+          const depth = n / Math.max(0.01, seaLevel);
+          const shade = 0.68 + depth * 0.38;
+          r = Math.min(255, Math.round(oceanRgb[0] * shade));
+          g = Math.min(255, Math.round(oceanRgb[1] * shade));
+          b = Math.min(255, Math.round(oceanRgb[2] * shade));
+        }
       } else if (n < seaLevel) {
-        // Бирюзовое мелководье у берега
-        r = Math.min(255, Math.round(oceanRgb[0] * 1.12 + 18));
-        g = Math.min(255, Math.round(oceanRgb[1] * 1.18 + 26));
-        b = Math.min(255, Math.round(oceanRgb[2] * 1.1 + 18));
-      } else if (n < seaLevel + 0.035) {
-        // Береговая песчаная кромка (стиль Spore)
-        r = 228;
-        g = 204;
-        b = 142;
+        // Бирюзовое мелководье у берега (или растрескавшийся берег в вакууме)
+        const coastBoost = 1 - vacuumFactor * 0.65;
+        r = Math.min(255, Math.round(oceanRgb[0] * (1 + 0.12 * coastBoost) + 18 * coastBoost));
+        g = Math.min(255, Math.round(oceanRgb[1] * (1 + 0.18 * coastBoost) + 26 * coastBoost));
+        b = Math.min(255, Math.round(oceanRgb[2] * (1 + 0.1 * coastBoost) + 18 * coastBoost));
+      } else if (n < seaLevel + 0.032) {
+        // Береговая кромка: песок в умеренном климате, иней на холоде, пыль в вакууме
+        const beachBase: [number, number, number] = [226, 202, 142];
+        const beach =
+          coldFactor > 0.25
+            ? mixRgb(beachBase, [214, 234, 246], coldFactor * 0.75)
+            : vacuumFactor > 0.3
+              ? mixRgb(beachBase, [138, 128, 118], vacuumFactor * 0.7)
+              : beachBase;
+        r = beach[0];
+        g = beach[1];
+        b = beach[2];
       } else if (n < 0.68) {
-        const t = (n - seaLevel) / (0.68 - seaLevel);
+        const t = (n - seaLevel) / Math.max(0.05, 0.68 - seaLevel);
         r = Math.round(landLowRgb[0] + (landHighRgb[0] - landLowRgb[0]) * t);
         g = Math.round(landLowRgb[1] + (landHighRgb[1] - landLowRgb[1]) * t);
         b = Math.round(landLowRgb[2] + (landHighRgb[2] - landLowRgb[2]) * t);
@@ -162,16 +242,24 @@ export function createPlanetCanvasTexture(
 
   ctx.putImageData(imgData, 0, 0);
 
-  // Деликатные стилизованные облачка при наличии атмосферы (T1+)
-  if (planet.tScore >= 1) {
+  // Плавная облачность зависит от атмосферы (0 в вакууме → лёгкие полосы → плотный циклонный покров)
+  const atmoCloudFactor = Math.max(0, Math.min(1, (atmo + 0.55) / 1.45));
+  if (atmoCloudFactor > 0.08 || planet.tScore >= 1) {
     const rng = mulberry32(planet.seed + 551);
-    const cloudCount = 8 + planet.tScore * 5;
-    ctx.fillStyle = `rgba(255, 255, 255, ${0.12 + planet.tScore * 0.04})`;
+    const cloudCount = Math.round(6 + atmoCloudFactor * 26 + planet.tScore * 3);
+    const cloudAlpha = Math.min(0.42, 0.06 + atmoCloudFactor * 0.26 + planet.tScore * 0.025);
+    const cloudColor =
+      heatFactor > 0.45
+        ? `rgba(255, 214, 176, ${cloudAlpha.toFixed(3)})`
+        : coldFactor > 0.45
+          ? `rgba(220, 244, 255, ${cloudAlpha.toFixed(3)})`
+          : `rgba(248, 253, 255, ${cloudAlpha.toFixed(3)})`;
+    ctx.fillStyle = cloudColor;
     for (let i = 0; i < cloudCount; i++) {
       const cx = rng() * width;
-      const cy = 34 + rng() * (height - 68);
-      const rx = 12 + rng() * 20;
-      const ry = 4 + rng() * 7;
+      const cy = 28 + rng() * (height - 56);
+      const rx = 10 + rng() * (18 + atmoCloudFactor * 24);
+      const ry = 3.5 + rng() * (5 + atmoCloudFactor * 8);
       ctx.beginPath();
       ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
       ctx.fill();

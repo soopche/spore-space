@@ -209,12 +209,47 @@ export interface ShipComputedStats {
   percents: ShipStatPercents;
 }
 
+export type AnimalArchetype = 'monkey' | 'snake' | 'bird' | 'crab' | 'mammoth' | 'deer';
+export type NativeRaceType = 'tribal' | 'horned' | 'aquatic' | 'crystalline';
+
+export function getSpeciesArchetypeLabel(
+  speciesType?: AnimalArchetype | NativeRaceType,
+): string {
+  switch (speciesType) {
+    case 'monkey':
+      return 'Примат';
+    case 'snake':
+      return 'Змея';
+    case 'bird':
+      return 'Птица';
+    case 'crab':
+      return 'Краб';
+    case 'mammoth':
+      return 'Гигант';
+    case 'deer':
+      return 'Олень';
+    case 'tribal':
+      return 'Племенной';
+    case 'horned':
+      return 'Рогатый';
+    case 'aquatic':
+      return 'Амфибия';
+    case 'crystalline':
+      return 'Кристальный';
+    default:
+      return '';
+  }
+}
+
 export interface CargoItem {
   id: string;
-  kind: 'creature' | 'flora' | 'relic';
+  kind: 'creature' | 'flora' | 'native' | 'relic';
   name: string;
   biome: PlanetBiome;
   color: string;
+  secondaryColor?: string;
+  speciesType?: AnimalArchetype | NativeRaceType;
+  sizeScale?: number;
   count: number;
 }
 
@@ -231,11 +266,20 @@ export interface PlanetPOI {
 
 export interface PlanetSurfaceEntity {
   id: string;
-  kind: 'creature' | 'flora' | 'relic' | 'turret';
+  kind: 'creature' | 'flora' | 'native' | 'relic' | 'turret';
   name: string;
   lat: number;
   lon: number;
   color: string;
+  secondaryColor?: string;
+  speciesType?: AnimalArchetype | NativeRaceType;
+  sizeScale?: number;
+  /** Элитная усиленная вышка на диких/нейтральных планетах (крупнее, больше HP, залп 2-4 снаряда) */
+  isEliteTower?: boolean;
+  /** Число снарядов в ответном залпе вышки (1 для обычной, 2..4 для элитной) */
+  salvoCount?: number;
+  /** Вышка спровоцирована первым выстрелом игрока и ведёт ответный огонь */
+  provoked?: boolean;
   collected: boolean;
   hp: number;
   maxHp: number;
@@ -270,6 +314,8 @@ export interface PlanetData {
   tScore: 0 | 1 | 2 | 3;
   floraSlots: number;
   creatureSlots: number;
+  /** Заселённые местные жители на планете (ускоряют добычу и усиливают биосферу) */
+  nativeSlots?: number;
   colonyCount: number;
   /** Уровень колонии игрока (1..4) — ускоряет добычу (с 10 мин до 5 мин) и расширяет склад */
   colonyLevel: number;
@@ -1323,13 +1369,36 @@ export function computePlanetTScore(
   atmosphere: number,
   floraSlots: number,
   creatureSlots: number,
+  nativeSlots = 0,
 ): 0 | 1 | 2 | 3 {
+  const dist = Math.hypot(temperature, atmosphere);
   const ring = computeClimateRing(temperature, atmosphere);
-  if (ring === 0) return 0;
-  const ecoLevel = Math.min(3, Math.floor((floraSlots + creatureSlots + 1) / 2));
-  if (ring === 1) return 1;
-  if (ring === 2) return ecoLevel >= 1 ? 2 : 1;
-  return ecoLevel >= 2 ? 3 : ecoLevel >= 1 ? 2 : 1;
+  const flora = Math.max(0, Math.floor(floraSlots || 0));
+  const creatures = Math.max(0, Math.floor(creatureSlots || 0));
+  const natives = Math.max(0, Math.floor(nativeSlots || 0));
+  const ecoTotal = flora + creatures + natives * 1.5;
+
+  // Пионерская биосфера способна стабилизировать пограничный климат до T1!
+  if (ring === 0) {
+    if (dist <= 1.05 && flora >= 2 && creatures >= 1) return 1;
+    return 0;
+  }
+  if (ring === 1) {
+    // Богатая экосистема из растений и животных поднимает планету с T1 сразу до T2!
+    if (flora >= 2 && creatures >= 2) return 2;
+    return 1;
+  }
+  if (ring === 2) {
+    // Полная биосфера (флора + фауна + жители) позволяет достичь T3 даже в среднем кольце!
+    if (flora >= 3 && creatures >= 3) return 3;
+    if (ecoTotal >= 6.5 && flora >= 2 && creatures >= 2) return 3;
+    return flora >= 1 || creatures >= 1 ? 2 : 1;
+  }
+  // Кольцо 3 (идеальный климат): растения и животные обязательны для полного T3
+  if (flora >= 2 && creatures >= 2) return 3;
+  if (ecoTotal >= 4 && (flora >= 1 && creatures >= 1)) return 3;
+  if (ecoTotal >= 1.5) return 2;
+  return 1;
 }
 
 /** Стартовая конфигурация корабля Ур.1 (укладывается в 400 очков, ~28-30% от макс. характеристик) */
@@ -1428,7 +1497,7 @@ export function applyStage2PayloadToSave(
       {
         id: 'starter-flora-1',
         kind: 'flora',
-        name: 'Береговой росток',
+        name: 'Пальма-Купол',
         biome: 'lush',
         color: '#54B878',
         count: 3,
@@ -1436,10 +1505,24 @@ export function applyStage2PayloadToSave(
       {
         id: 'starter-creature-1',
         kind: 'creature',
-        name: 'Малый рифовик',
+        name: 'Древесный Примат',
         biome: 'lush',
         color: payload.appearance.primaryColor || '#E87A30',
+        secondaryColor: '#F5C242',
+        speciesType: 'monkey',
+        sizeScale: 1.15,
         count: 2,
+      },
+      {
+        id: 'starter-creature-2',
+        kind: 'creature',
+        name: 'Изумрудная Кобра',
+        biome: 'lush',
+        color: '#34D399',
+        secondaryColor: '#F5C242',
+        speciesType: 'snake',
+        sizeScale: 1.2,
+        count: 1,
       },
     ],
     relics: existingSave?.relics ?? [],

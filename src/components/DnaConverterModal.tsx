@@ -106,22 +106,22 @@ export const DnaConverterModal: React.FC<DnaConverterModalProps> = ({
             <button
               type="button"
               data-testid="dna-convert-50"
-              disabled={safeReserve < 50}
-              onClick={() => handleConvert(50)}
+              disabled={safeReserve < DNA_PER_MONEY}
+              onClick={() => handleConvert(DNA_PER_MONEY)}
               className="py-2.5 px-2 rounded-xl bg-[#182E3F] hover:bg-[#224259] disabled:opacity-40 disabled:cursor-not-allowed border border-[#48BFE3]/40 text-center transition-colors cursor-pointer"
             >
-              <div className="hud-num font-bold text-xs text-[#54B878]">50 ДНК</div>
+              <div className="hud-num font-bold text-xs text-[#54B878]">{DNA_PER_MONEY} ДНК</div>
               <div className="hud-num font-extrabold text-xs text-[#F5C242] mt-0.5">+1 Деньги</div>
             </button>
 
             <button
               type="button"
               data-testid="dna-convert-500"
-              disabled={safeReserve < 500}
-              onClick={() => handleConvert(500)}
+              disabled={safeReserve < DNA_PER_MONEY * 10}
+              onClick={() => handleConvert(DNA_PER_MONEY * 10)}
               className="py-2.5 px-2 rounded-xl bg-[#182E3F] hover:bg-[#224259] disabled:opacity-40 disabled:cursor-not-allowed border border-[#48BFE3]/40 text-center transition-colors cursor-pointer"
             >
-              <div className="hud-num font-bold text-xs text-[#54B878]">500 ДНК</div>
+              <div className="hud-num font-bold text-xs text-[#54B878]">{DNA_PER_MONEY * 10} ДНК</div>
               <div className="hud-num font-extrabold text-xs text-[#F5C242] mt-0.5">+10 Денег</div>
             </button>
 

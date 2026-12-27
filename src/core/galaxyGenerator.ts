@@ -1,12 +1,15 @@
 import {
   AdventureQuestType,
+  AnimalArchetype,
   FactionOwner,
+  NativeRaceType,
   PlanetBiome,
   PlanetData,
   PlanetPOI,
   PlanetSizeClass,
   PlanetSurfaceEntity,
   StarSystemData,
+  computeClimateRing,
   computePlanetTScore,
 } from './spaceContract';
 import { getColonyStorageCap, getPlanetResourceType } from './spaceEconomy';
@@ -282,54 +285,188 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
+const ANIMAL_SPECIES_POOL: Array<{
+  archetype: AnimalArchetype;
+  names: string[];
+  colors: string[];
+  secondary: string[];
+  minScale: number;
+  maxScale: number;
+}> = [
+  {
+    archetype: 'monkey',
+    names: ['Древесный Примат', 'Золотая Мартышка', 'Скальный Гиббон'],
+    colors: ['#D97736', '#A46234', '#E6A23C'],
+    secondary: ['#F5C242', '#FCE7B2', '#48BFE3'],
+    minScale: 0.95,
+    maxScale: 1.35,
+  },
+  {
+    archetype: 'snake',
+    names: ['Изумрудная Кобра', 'Неоновый Питон', 'Песчаная Гадюка'],
+    colors: ['#34D399', '#A855F7', '#F59E0B'],
+    secondary: ['#F5C242', '#38BDF8', '#EF4444'],
+    minScale: 1.0,
+    maxScale: 1.48,
+  },
+  {
+    archetype: 'bird',
+    names: ['Гребнистый Страус', 'Лазурный Бегун', 'Огненная Птица'],
+    colors: ['#38BDF8', '#FB7185', '#FBBF24'],
+    secondary: ['#F5C242', '#FFFFFF', '#48BFE3'],
+    minScale: 1.0,
+    maxScale: 1.42,
+  },
+  {
+    archetype: 'crab',
+    names: ['Рифовый Краб', 'Панцирный Скорпид', 'Кристальный Краб'],
+    colors: ['#EF4444', '#F97316', '#8B5CF6'],
+    secondary: ['#FDE047', '#38BDF8', '#F5C242'],
+    minScale: 0.95,
+    maxScale: 1.5,
+  },
+  {
+    archetype: 'mammoth',
+    names: ['Гигантский Мамонт', 'Мохнатый Титан', 'Рогатый Бегемот'],
+    colors: ['#9B6B43', '#64748B', '#54B878'],
+    secondary: ['#F8FAFC', '#F5C242', '#E2E8F0'],
+    minScale: 1.55,
+    maxScale: 2.05,
+  },
+  {
+    archetype: 'deer',
+    names: ['Светлорогий Олень', 'Быстрый Спринтер', 'Лесной Олень'],
+    colors: ['#C58B59', '#60A5FA', '#54B878'],
+    secondary: ['#FDE68A', '#F5C242', '#E0F2FE'],
+    minScale: 1.05,
+    maxScale: 1.55,
+  },
+];
+
+const NATIVE_RACE_POOL: Array<{
+  raceType: NativeRaceType;
+  names: string[];
+  colors: string[];
+  secondary: string[];
+}> = [
+  {
+    raceType: 'tribal',
+    names: ['Житель племени Солнца', 'Охотник Долины', 'Хранитель Костра'],
+    colors: ['#E87A30', '#54B878', '#F59E0B', '#EC4899'],
+    secondary: ['#F5C242', '#38BDF8', '#FEF08A'],
+  },
+  {
+    raceType: 'horned',
+    names: ['Рогатый Кочевник', 'Воин Саванны', 'Следопыт Дюн'],
+    colors: ['#EF4444', '#D97706', '#C084FC', '#14B8A6'],
+    secondary: ['#F5C242', '#F8FAFC', '#FDBA74'],
+  },
+  {
+    raceType: 'aquatic',
+    names: ['Амфибия-Ныряльщик', 'Ловец Приливов', 'Лазурный Житель'],
+    colors: ['#38BDF8', '#06B6D4', '#3B82F6', '#34D399'],
+    secondary: ['#FDE047', '#F472B6', '#A7F3D0'],
+  },
+  {
+    raceType: 'crystalline',
+    names: ['Кристальный Мудрец', 'Звёздный Поселенец', 'Призменный Житель'],
+    colors: ['#A855F7', '#6366F1', '#2DD4BF', '#F43F5E'],
+    secondary: ['#7CE2FF', '#F5C242', '#E9D5FF'],
+  },
+];
+
 function generateSurfaceEntities(
   planetId: string,
   biome: PlanetBiome,
   owner: FactionOwner,
   sizeClass: PlanetSizeClass,
   factionId: SpaceFactionId | null,
+  tScore: number,
+  climateRing: number,
+  isHomeworld: boolean,
   rng: () => number,
 ): PlanetSurfaceEntity[] {
   const meta = BIOME_META[biome];
   const entities: PlanetSurfaceEntity[] = [];
 
-  const floraCount = sizeClass === 'giant' ? 5 : sizeClass === 'small' ? 2 : 3;
-  const creatureCount = sizeClass === 'giant' ? 5 : sizeClass === 'small' ? 2 : 3;
+  const floraCount = sizeClass === 'giant' ? 6 : sizeClass === 'small' ? 3 : 4;
+  const creatureCount = sizeClass === 'giant' ? 6 : sizeClass === 'small' ? 3 : 5;
 
   for (let i = 0; i < floraCount; i++) {
+    const lat = i === 0 ? 0.28 : (rng() - 0.5) * 2.1;
+    const lon = i === 0 ? 0.2 : (rng() - 0.5) * Math.PI * 2;
     entities.push({
       id: `${planetId}-flora-${i}`,
       kind: 'flora',
       name: meta.floraNames[i % meta.floraNames.length],
-      lat: (rng() - 0.5) * 2.1,
-      lon: (rng() - 0.5) * Math.PI * 2,
+      lat,
+      lon,
       color: meta.landLow,
+      sizeScale: Number((0.95 + rng() * 0.45).toFixed(2)),
       collected: false,
       hp: 30,
       maxHp: 30,
     });
   }
 
+  // Разнообразные животные (обезьяны, змеи, птицы, крабы, крупные мамонты, олени) + разный размер!
+  const speciesOffset = Math.floor(rng() * ANIMAL_SPECIES_POOL.length);
   for (let i = 0; i < creatureCount; i++) {
-    // Первые 2 существа бродят неподалёку от зоны входа на орбиту (вокруг базы-города), остальные по всей планете
-    const lat = i === 0 ? 0.31 : i === 1 ? 0.2 : (rng() - 0.5) * 1.9;
-    const lon = i === 0 ? 0.28 : i === 1 ? 0.5 : (rng() - 0.5) * Math.PI * 2;
+    const lat =
+      i === 0 ? 0.3 : i === 1 ? 0.19 : i === 2 ? 0.14 : (rng() - 0.5) * 1.9;
+    const lon =
+      i === 0 ? 0.27 : i === 1 ? 0.48 : i === 2 ? 0.34 : (rng() - 0.5) * Math.PI * 2;
+    const spec = ANIMAL_SPECIES_POOL[(speciesOffset + i) % ANIMAL_SPECIES_POOL.length];
+    const scale = Number(
+      (spec.minScale + rng() * (spec.maxScale - spec.minScale)).toFixed(2),
+    );
+    const primaryCol = spec.colors[Math.floor(rng() * spec.colors.length)];
+    const secCol = spec.secondary[Math.floor(rng() * spec.secondary.length)];
+    const spName = spec.names[Math.floor(rng() * spec.names.length)];
     entities.push({
       id: `${planetId}-creature-${i}`,
       kind: 'creature',
-      name: meta.creatureNames[i % meta.creatureNames.length],
+      name: scale >= 1.5 ? `${spName} (Крупн.)` : spName,
       lat,
       lon,
-      color: i % 3 === 0 ? '#54B878' : i % 3 === 1 ? '#F5C242' : '#A855F7',
+      color: primaryCol,
+      secondaryColor: secCol,
+      speciesType: spec.archetype,
+      sizeScale: scale,
       collected: false,
       hp: 40,
       maxHp: 40,
     });
   }
 
+  // Местные жители появляются ТОЛЬКО на планетах с лучшим климатом (T2+ / зелёное кольцо / цветущие миры)!
+  const hasGoodClimate = isHomeworld || tScore >= 2 || (climateRing >= 2 && biome === 'lush');
+  if (hasGoodClimate) {
+    const nativeCount = sizeClass === 'giant' ? 4 : sizeClass === 'small' ? 2 : 3;
+    const raceOffset = Math.floor(rng() * NATIVE_RACE_POOL.length);
+    for (let i = 0; i < nativeCount; i++) {
+      const raceSpec = NATIVE_RACE_POOL[(raceOffset + i) % NATIVE_RACE_POOL.length];
+      const lat = i === 0 ? 0.24 : i === 1 ? 0.34 : (rng() - 0.5) * 1.4;
+      const lon = i === 0 ? 0.33 : i === 1 ? 0.22 : (rng() - 0.5) * Math.PI * 2;
+      entities.push({
+        id: `${planetId}-native-${i}`,
+        kind: 'native',
+        name: raceSpec.names[Math.floor(rng() * raceSpec.names.length)],
+        lat,
+        lon,
+        color: raceSpec.colors[Math.floor(rng() * raceSpec.colors.length)],
+        secondaryColor: raceSpec.secondary[Math.floor(rng() * raceSpec.secondary.length)],
+        speciesType: raceSpec.raceType,
+        sizeScale: Number((1.0 + rng() * 0.25).toFixed(2)),
+        collected: false,
+        hp: 45,
+        maxHp: 45,
+      });
+    }
+  }
+
   const relicCount = sizeClass === 'giant' ? 3 : 2;
   for (let i = 0; i < relicCount; i++) {
-    // Первый сундук-реликвия с золотым лучом виден уже на стартовом полушарии!
     const lat = i === 0 ? 0.34 : (rng() - 0.5) * 1.6;
     const lon = i === 0 ? 0.48 : (rng() - 0.5) * Math.PI * 2;
     entities.push({
@@ -345,7 +482,7 @@ function generateSurfaceEntities(
     });
   }
 
-  // ПВО-турели: 4..6 высоких башен плотным кольцом вокруг Главной Цитадели (lat: 0.32, lon: 0.38)
+  // ПВО-башни цитаделей рас И мощные заброшенные вышки на диких/нейтральных планетах
   const isPopulatedRace = Boolean(factionId) && owner !== 'player' && owner !== 'wild';
   const turretCount = isPopulatedRace
     ? sizeClass === 'giant'
@@ -355,16 +492,15 @@ function generateSurfaceEntities(
         : 5
     : owner === 'wild'
       ? sizeClass === 'giant'
-        ? 2
+        ? 3
         : sizeClass === 'small'
-          ? 0
-          : 1
+          ? 1
+          : 2
       : 0;
 
   const factionColor = factionId ? FACTION_CATALOG[factionId].color : '#E87A30';
-  const turretHp = sizeClass === 'giant' ? 145 : sizeClass === 'small' ? 90 : 115;
+  const baseRaceTurretHp = sizeClass === 'giant' ? 185 : sizeClass === 'small' ? 115 : 145;
 
-  // Кольцевой периметр ПВО вокруг Главной Базы-Города (lat: 0.32, lon: 0.38)
   const citadelLat = 0.32;
   const citadelLon = 0.38;
   const ringSpan = sizeClass === 'small' ? 0.24 : sizeClass === 'giant' ? 0.085 : 0.145;
@@ -376,21 +512,50 @@ function generateSurfaceEntities(
       const ang = (i / turretCount) * Math.PI * 2 + 0.35;
       lat = citadelLat + Math.sin(ang) * ringSpan;
       lon = citadelLon + (Math.cos(ang) * ringSpan) / Math.max(0.5, Math.cos(citadelLat));
+      entities.push({
+        id: `${planetId}-turret-${i}`,
+        kind: 'turret',
+        name: `ПВО-башня цитадели #${i + 1}`,
+        lat,
+        lon,
+        color: factionColor,
+        sizeScale: 1.0,
+        salvoCount: 1,
+        provoked: false,
+        collected: false,
+        hp: baseRaceTurretHp,
+        maxHp: baseRaceTurretHp,
+      });
     } else {
-      lat = i === 0 ? 0.36 : (rng() - 0.5) * 1.65;
-      lon = i === 0 ? 0.24 : (rng() - 0.5) * Math.PI * 2;
+      // Дикая/нейтральная заброшенная вышка: ГОРАЗДО крепче, пассивна до 1-го выстрела,
+      // а иногда попадается КРУПНАЯ элитная мега-вышка с залпом 2-3-4 уклонимых снарядов!
+      lat = i === 0 ? 0.3 : i === 1 ? 0.16 : (rng() - 0.5) * 1.5;
+      lon = i === 0 ? 0.26 : i === 1 ? 0.44 : (rng() - 0.5) * Math.PI * 2;
+      const isElite = (i === 1 && sizeClass !== 'small') || rng() < 0.42;
+      const salvoCount = isElite ? 2 + Math.floor(rng() * 3) : 1; // 2, 3 или 4 снаряда!
+      const towerHp = isElite
+        ? Math.round(520 + salvoCount * 65 + (sizeClass === 'giant' ? 120 : 0))
+        : Math.round(290 + (sizeClass === 'giant' ? 90 : sizeClass === 'small' ? 0 : 40));
+      const towerScale = isElite ? Number((1.52 + salvoCount * 0.09).toFixed(2)) : 1.15;
+
+      entities.push({
+        id: `${planetId}-turret-${i}`,
+        kind: 'turret',
+        name: isElite
+          ? `Усиленная древняя вышка (×${salvoCount})`
+          : 'Заброшенная боевая вышка',
+        lat,
+        lon,
+        color: isElite ? '#FF3D71' : '#F59E0B',
+        sizeScale: towerScale,
+        isEliteTower: isElite,
+        salvoCount,
+        provoked: false,
+        collected: false,
+        hp: towerHp,
+        maxHp: towerHp,
+      });
     }
-    entities.push({
-      id: `${planetId}-turret-${i}`,
-      kind: 'turret',
-      name: isPopulatedRace ? `ПВО-башня цитадели #${i + 1}` : 'Древняя ПВО-башня',
-      lat,
-      lon,
-      color: factionColor,
-      collected: false,
-      hp: turretHp,
-      maxHp: turretHp,
-    });
   }
 
   return entities;
@@ -619,6 +784,9 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
 
       const enemyBasesCount = pois.filter((poi) => poi.kind === 'enemy_base').length;
 
+      const climateRing = isHomeworld ? 3 : computeClimateRing(temperature, atmosphere);
+      const nativeSlots = isHomeworld ? 2 : tScore >= 2 ? 1 : 0;
+
       planets.push({
         id: planetId,
         systemId: `sys-${i}`,
@@ -647,6 +815,7 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         tScore,
         floraSlots,
         creatureSlots,
+        nativeSlots,
         colonyCount: isHomeworld ? 1 : isPopulatedByRace ? Math.max(1, enemyBasesCount) : 0,
         colonyLevel: 1,
         lastCollectAt: Date.now(),
@@ -661,6 +830,9 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
           planetOwner,
           sizeClass,
           planetFactionId,
+          tScore,
+          climateRing,
+          isHomeworld,
           pRng,
         ),
       });

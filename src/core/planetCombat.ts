@@ -107,6 +107,8 @@ export interface OrbitalEnemyShip {
   /** Прогресс взлёта с поверхности планеты (0..1; 1 = на боевой орбите) */
   launchProgress: number;
   launchStartPos?: Vec3Like;
+  /** Оставшееся время оглушения от ракеты игрока (секунды, до 1.0с) */
+  stunTimer?: number;
   alive: boolean;
 }
 
@@ -121,7 +123,9 @@ export interface CombatProjectile {
   ttl: number;
   isMissile?: boolean;
   isHeavyRocket?: boolean;
+  isNeutralTowerShot?: boolean;
   blastRadius?: number;
+  stunDurationSec?: number;
   targetId?: string | null;
 }
 
@@ -210,10 +214,11 @@ export function computeCityBaseDamageMultiplier(aliveAaTurretsCount: number): nu
   return aliveAaTurretsCount > 0 ? 0.15 : 1.0;
 }
 
-/** Применяет урон к вражескому кораблю (сначала по щиту, затем по корпусу) */
+/** Применяет урон (и опциональное оглушение) к вражескому кораблю (сначала по щиту, затем по корпусу) */
 export function applyDamageToEnemyShip(
   ship: OrbitalEnemyShip,
   damage: number,
+  stunDurationSec = 0,
 ): { nextShip: OrbitalEnemyShip; destroyed: boolean } {
   const dmg = Math.max(0, damage);
   let shield = ship.shield || 0;
@@ -228,11 +233,17 @@ export function applyDamageToEnemyShip(
   }
 
   const alive = hp > 0;
+  const nextStun =
+    alive && stunDurationSec > 0
+      ? Math.max(ship.stunTimer ?? 0, stunDurationSec)
+      : ship.stunTimer ?? 0;
+
   return {
     nextShip: {
       ...ship,
       shield: Math.round(shield),
       hp: Math.round(hp),
+      stunTimer: Number(nextStun.toFixed(3)),
       alive,
     },
     destroyed: !alive,
@@ -488,13 +499,24 @@ export function stepOrbitalShips(
       desiredPos = vScale(vNorm(candidate), targetOrbitR);
     }
 
-    // Фаза взлёта с поверхности планеты на орбиту!
+    // Фаза взлёта и проверка оглушения (1.0с от ракет игрока)
+    const prevStun = Math.max(0, ship.stunTimer ?? 0);
+    const nextStun = Math.max(0, prevStun - safeDt);
+    const isStunned = prevStun > 0;
+
     let nextLaunchProgress = ship.launchProgress ?? 1;
     let nextPos: Vec3Like;
     let nextVel: Vec3Like;
     let lookDir: Vec3Like;
 
-    if (nextLaunchProgress < 1) {
+    if (isStunned) {
+      const damp = Math.exp(-8.5 * safeDt);
+      nextVel = vScale(ship.vel, damp);
+      const rawPos = vAdd(ship.pos, vScale(nextVel, safeDt));
+      const curR = Math.max(profile.flightRadius + profile.minAlt + 0.8, vLen(rawPos));
+      nextPos = vScale(vNorm(rawPos), curR);
+      lookDir = ship.forward;
+    } else if (nextLaunchProgress < 1) {
       nextLaunchProgress = Math.min(1, nextLaunchProgress + safeDt / 1.45);
       const ease = 1 - Math.pow(1 - nextLaunchProgress, 3);
       const startPos = ship.launchStartPos ?? ship.pos;
@@ -546,10 +568,12 @@ export function stepOrbitalShips(
           : ship.forward;
     }
 
-    let nextCooldown = ship.fireCooldown - safeDt;
-    let nextMissileCooldown = (ship.missileCooldown ?? 3.8) - safeDt;
+    let nextCooldown = isStunned ? Math.max(0.25, ship.fireCooldown) : ship.fireCooldown - safeDt;
+    let nextMissileCooldown = isStunned
+      ? Math.max(0.5, ship.missileCooldown ?? 3.8)
+      : (ship.missileCooldown ?? 3.8) - safeDt;
 
-    if (isHostile && nextLaunchProgress >= 0.92 && nextCooldown <= 0) {
+    if (!isStunned && isHostile && nextLaunchProgress >= 0.92 && nextCooldown <= 0) {
       const distToPlayer = vLen(vSub(playerPos, nextPos));
       if (distToPlayer < profile.turretRange * 1.55) {
         const aimDir = vNorm(vSub(playerPos, nextPos));
@@ -608,6 +632,7 @@ export function stepOrbitalShips(
 
     // Тяжёлые уклонимые ракеты Крейсеров и Босса!
     if (
+      !isStunned &&
       isHostile &&
       nextLaunchProgress >= 0.95 &&
       (ship.shipClass === 'cruiser' || ship.shipClass === 'boss') &&
@@ -649,6 +674,7 @@ export function stepOrbitalShips(
       fireCooldown: nextCooldown,
       missileCooldown: nextMissileCooldown,
       launchProgress: nextLaunchProgress,
+      stunTimer: Number(nextStun.toFixed(3)),
     });
   }
 
@@ -677,6 +703,56 @@ export function createSurfaceAAProjectile(
   };
 }
 
+/**
+ * Создаёт ответный веерный залп (1..4 уклонимых энерго-снарядов) заброшенной вышки на нейтральной планете.
+ * Скорость снарядов умеренная (15.5..17.5 ед/с), чтобы игрок мог красиво уклониться манёвром WASD/Shift!
+ */
+export function createNeutralTowerVolley(
+  idPrefix: string,
+  originSurfacePos: Vec3Like,
+  playerPos: Vec3Like,
+  salvoCount: number,
+  isElite: boolean,
+): CombatProjectile[] {
+  const count = Math.max(1, Math.min(4, Math.floor(salvoCount || 1)));
+  const baseDir = vNorm(vSub(playerPos, originSurfacePos));
+  const surfUp = vNorm(originSurfacePos);
+  let sideAxis = vCross(baseDir, surfUp);
+  if (vLen(sideAxis) < 0.05) {
+    sideAxis = vCross(baseDir, { x: 1, y: 0, z: 0 });
+  }
+  sideAxis = vNorm(sideAxis);
+  const altAxis = vNorm(vCross(sideAxis, baseDir));
+
+  const boltSpeed = isElite ? 17.5 : 15.8;
+  const damage = isElite ? 16 : 12;
+  const spreadStep = count >= 4 ? 0.12 : 0.145;
+  const projectiles: CombatProjectile[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const offset = count === 1 ? 0 : i - (count - 1) / 2;
+    const pitchJitter = count >= 3 && i % 2 === 1 ? 0.045 : count >= 3 ? -0.025 : 0;
+    const shotDir = vNorm(
+      vAdd(
+        vAdd(baseDir, vScale(sideAxis, offset * spreadStep)),
+        vScale(altAxis, pitchJitter),
+      ),
+    );
+    projectiles.push({
+      id: `${idPrefix}_${i}`,
+      from: 'surface_aa',
+      pos: vAdd(originSurfacePos, vScale(shotDir, 1.35)),
+      vel: vScale(shotDir, boltSpeed),
+      damage,
+      color: isElite ? '#FF3D71' : '#FFB703',
+      radius: isElite ? 0.72 : 0.58,
+      ttl: 4.4,
+      isNeutralTowerShot: true,
+    });
+  }
+  return projectiles;
+}
+
 /** Создаёт выстрел лазера игрока точно из пушек в 3D-точку под курсором */
 export function createPlayerLaserProjectile(
   id: string,
@@ -701,7 +777,7 @@ export function createPlayerLaserProjectile(
   };
 }
 
-/** Создаёт ракету игрока с уроном и радиусом взрыва по уровню tech.missileLevel */
+/** Создаёт мощную отличимую ракету игрока (высокий урон + оглушение цели на 1.0с!) */
 export function createPlayerMissileProjectile(
   id: string,
   podPos: Vec3Like,
@@ -712,20 +788,22 @@ export function createPlayerMissileProjectile(
 ): CombatProjectile {
   const dir = vNorm(vSub(aimTargetPos, podPos));
   const spec = useTechSpec ? getMissileSpec(missileLevelOrDamage) : null;
-  const speed = spec ? spec.speed : 54;
+  const speed = spec ? spec.speed : 56;
   const damage = spec ? spec.damage : missileLevelOrDamage;
-  const blastRadius = spec ? spec.blastRadius : 5.0;
+  const blastRadius = spec ? spec.blastRadius : 6.2;
+  const stunDurationSec = spec ? spec.stunDurationSec : 1.0;
   return {
     id,
     from: 'player',
     pos: podPos,
     vel: vScale(dir, speed),
     damage,
-    color: '#FF7D45',
-    radius: 0.88,
-    ttl: 3.8,
+    color: '#38E8FF',
+    radius: 1.05,
+    ttl: 4.0,
     isMissile: true,
     blastRadius,
+    stunDurationSec,
     targetId,
   };
 }

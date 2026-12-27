@@ -1103,35 +1103,78 @@ export function buildCruiserMesh(
 }
 
 /** 3D-модель самонаводящейся ракеты игрока */
-export function buildMissileMesh(colorHex = '#FF7D45'): THREE.Group {
+/** Яркая визуально отличимая ионно-плазменная ракета игрока (цианово-золотая с Х-крыльями и кольцом оглушения!) */
+export function buildMissileMesh(colorHex = '#38E8FF', isPlayer = true): THREE.Group {
   const g = new THREE.Group();
   const body = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.14, 0.16, 1.05, 8),
-    new THREE.MeshStandardMaterial({ color: '#E2EDF5', roughness: 0.35, metalness: 0.5 }),
+    new THREE.CylinderGeometry(isPlayer ? 0.18 : 0.14, isPlayer ? 0.22 : 0.16, isPlayer ? 1.45 : 1.05, 10),
+    new THREE.MeshStandardMaterial({
+      color: isPlayer ? '#F0FAFF' : '#E2EDF5',
+      roughness: 0.25,
+      metalness: 0.65,
+    }),
   );
   body.rotation.x = Math.PI / 2;
 
   const warhead = new THREE.Mesh(
-    new THREE.ConeGeometry(0.15, 0.38, 8),
-    new THREE.MeshBasicMaterial({ color: colorHex }),
+    new THREE.ConeGeometry(isPlayer ? 0.21 : 0.15, isPlayer ? 0.52 : 0.38, 10),
+    new THREE.MeshBasicMaterial({ color: isPlayer ? '#7CEBFF' : colorHex }),
   );
   warhead.rotation.x = Math.PI / 2;
-  warhead.position.z = 0.7;
+  warhead.position.z = isPlayer ? 0.96 : 0.7;
 
   const flame = new THREE.Mesh(
-    new THREE.ConeGeometry(0.2, 0.95, 8),
+    new THREE.ConeGeometry(isPlayer ? 0.28 : 0.2, isPlayer ? 1.85 : 0.95, 8),
     new THREE.MeshBasicMaterial({
-      color: '#F5C242',
+      color: isPlayer ? '#38E8FF' : '#F5C242',
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.92,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }),
   );
   flame.rotation.x = -Math.PI / 2;
-  flame.position.z = -0.95;
+  flame.position.z = isPlayer ? -1.55 : -0.95;
 
   g.add(body, warhead, flame);
+
+  if (isPlayer) {
+    // 4 золотых Х-стабилизатора и сияющее импульсное кольцо оглушения
+    const finMat = new THREE.MeshBasicMaterial({ color: '#F5C242' });
+    for (let i = 0; i < 4; i++) {
+      const fin = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.56, 0.36), finMat);
+      const ang = (i * Math.PI) / 2 + Math.PI / 4;
+      fin.position.set(Math.cos(ang) * 0.22, Math.sin(ang) * 0.22, -0.45);
+      fin.rotation.z = ang + Math.PI / 2;
+      g.add(fin);
+    }
+
+    const shockRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.36, 0.055, 8, 16),
+      new THREE.MeshBasicMaterial({
+        color: '#38E8FF',
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    shockRing.position.z = 0.25;
+    const innerFlame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.14, 1.35, 8),
+      new THREE.MeshBasicMaterial({
+        color: '#FFF7C2',
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    innerFlame.rotation.x = -Math.PI / 2;
+    innerFlame.position.z = -1.25;
+    g.add(shockRing, innerFlame);
+  }
+
   return g;
 }
 

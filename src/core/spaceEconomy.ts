@@ -1,11 +1,11 @@
 /**
  * Экономика Космической Эры:
  * - 4 вида планетарных ресурсов (Красная пряность, Синяя плазма, Зелёный бионектар, Фиолетовый квант)
- * - Медленная добыча колониями (10 мин -> 5 мин за единицу ресурса) + уровни колоний (Ур. 1..4)
- * - Топливные баки (100 / 180 / 280 / 420), Ракеты (Ур. 1..4 + боезапас),
+ * - Добыча колониями (от 6 мин в базе до 3 мин с прокачкой и биосферой!) + уровни колоний (Ур. 1..4)
+ * - Топливные баки (100 / 180 / 280 / 420), Ракеты (Ур. 1..4 + оглушение 1с),
  *   Раздельные терраформ-пушки (Термо-пушка Ур. 0..4 и Атмо-пушка Ур. 0..4 + секунды луча)
  * - Лазеры (Ур. 1..5), Ускорители (Ур. 1..5), Дозаправка у нейтралов/союзников
- * - Конвертер ДНК из Этапа 2 -> Космические Деньги (строго 50 ДНК = 1 Деньги)
+ * - Конвертер ДНК из Этапа 2 -> Космические Деньги (строго 10 ДНК = 1 Деньги)
  */
 
 import type {
@@ -55,11 +55,12 @@ export interface ShipTechLevels {
 
 export const RESOURCE_TYPES: ResourceType[] = ['red', 'blue', 'green', 'purple'];
 
-/** Строгий курс обмена ДНК -> Деньги: 50 ДНК = 1 Деньги */
-export const DNA_PER_MONEY = 50;
+/** Строгий курс обмена ДНК -> Деньги: 10 ДНК = 1 Деньги */
+export const DNA_PER_MONEY = 10;
 export const INITIAL_SPACE_MONEY = 1500;
 export const DEFAULT_TEST_DNA_RESERVE = 1500;
 export const MISSILE_COOLDOWN_SEC = 5.0;
+export const PLAYER_MISSILE_STUN_SEC = 1.0;
 
 export const RESOURCE_META: Record<
   ResourceType,
@@ -205,15 +206,52 @@ export function getColonyStorageCap(sizeClass: PlanetSizeClass, colonyLevel = 1)
 }
 
 /**
- * Интервал добычи 1 единицы ресурса на колонии игрока (секунды):
- * - T0, колония Ур.1: 600 сек (10 минут)
- * - T3, колония Ур.4: 300 сек (5 минут)
+ * Ускорение добычи ресурсов от заселённой биосферы (растения, животные, местные жители), в секундах за цикл:
+ * - Каждое растение (до 3): -6с (до -18с)
+ * - Каждое животное (до 3): -7с (до -21с)
+ * - Каждый местный житель (до 2): -4.5с (до -9с)
+ * Максимум бонуса биосферы: -48 секунд к каждому циклу добычи!
  */
-export function getColonyMiningIntervalSec(tScore: number, colonyLevel: number): number {
+export function getEcosystemMiningBonusSec(
+  floraSlots = 0,
+  creatureSlots = 0,
+  nativeSlots = 0,
+): number {
+  const f = Math.max(0, Math.min(3, Math.floor(floraSlots || 0)));
+  const c = Math.max(0, Math.min(3, Math.floor(creatureSlots || 0)));
+  const n = Math.max(0, Math.min(2, Math.floor(nativeSlots || 0)));
+  return Math.min(48, Math.round(f * 6 + c * 7 + n * 4.5));
+}
+
+/** Процент ускорения добычи от биосферы для отображения в HUD колонии */
+export function getEcosystemMiningBonusPct(
+  floraSlots = 0,
+  creatureSlots = 0,
+  nativeSlots = 0,
+): number {
+  const savedSec = getEcosystemMiningBonusSec(floraSlots, creatureSlots, nativeSlots);
+  if (savedSec <= 0) return 0;
+  return Math.round((savedSec / 180) * 100);
+}
+
+/**
+ * Интервал добычи 1 единицы ресурса на колонии игрока (секунды):
+ * - Худший вариант (T0, колония Ур.1, без растений/животных): 360 сек (6 минут)
+ * - Полная прокачка (T3, колония Ур.4 + полная биосфера): 180 сек (3 минуты)
+ */
+export function getColonyMiningIntervalSec(
+  tScore: number,
+  colonyLevel: number,
+  floraSlots = 0,
+  creatureSlots = 0,
+  nativeSlots = 0,
+): number {
   const clampedT = Math.max(0, Math.min(3, Math.floor(tScore || 0)));
   const clampedLvl = Math.max(1, Math.min(4, Math.floor(colonyLevel || 1)));
-  const progress = (clampedT / 3) * 0.5 + ((clampedLvl - 1) / 3) * 0.5;
-  return Math.round(600 - 300 * progress);
+  const levelReduction = ((clampedLvl - 1) / 3) * 90; // до -90с
+  const tScoreReduction = (clampedT / 3) * 42; // до -42с
+  const ecoReduction = getEcosystemMiningBonusSec(floraSlots, creatureSlots, nativeSlots); // до -48с
+  return Math.max(180, Math.round(360 - levelReduction - tScoreReduction - ecoReduction));
 }
 
 /** Сколько секунд осталось до следующей единицы ресурса на колонии */
@@ -222,7 +260,13 @@ export function getNextResourceCountdownSec(planet: PlanetData): number {
   const lvl = Math.max(1, Math.min(4, Math.floor(planet.colonyLevel || 1)));
   const cap = planet.storageCap || getColonyStorageCap(planet.sizeClass, lvl);
   if ((planet.storedResources || 0) >= cap) return 0;
-  const interval = getColonyMiningIntervalSec(planet.tScore, lvl);
+  const interval = getColonyMiningIntervalSec(
+    planet.tScore,
+    lvl,
+    planet.floraSlots,
+    planet.creatureSlots,
+    planet.nativeSlots ?? 0,
+  );
   const progress = Math.max(0, planet.miningProgressSec || 0);
   return Math.max(0, Math.ceil(interval - progress));
 }
@@ -241,9 +285,18 @@ export function getColonyProductionRatePerMin(
   tScore: number,
   colonyCount: number,
   colonyLevel = 1,
+  floraSlots = 0,
+  creatureSlots = 0,
+  nativeSlots = 0,
 ): number {
   if (colonyCount <= 0) return 0;
-  const intervalSec = getColonyMiningIntervalSec(tScore, colonyLevel);
+  const intervalSec = getColonyMiningIntervalSec(
+    tScore,
+    colonyLevel,
+    floraSlots,
+    creatureSlots,
+    nativeSlots,
+  );
   return Number((60 / intervalSec).toFixed(2));
 }
 
@@ -282,7 +335,13 @@ export function advanceGalaxyProduction(
         return pl;
       }
 
-      const interval = getColonyMiningIntervalSec(pl.tScore, lvl);
+      const interval = getColonyMiningIntervalSec(
+        pl.tScore,
+        lvl,
+        pl.floraSlots,
+        pl.creatureSlots,
+        pl.nativeSlots ?? 0,
+      );
       let progress = (pl.miningProgressSec || 0) + elapsedSec;
       const produced = Math.floor(progress / interval);
       let nextStored = current;
@@ -374,7 +433,7 @@ export function addResources(resources: ResourceBag, delta: Partial<ResourceBag>
 
 /**
  * Конвертер ДНК из Этапа 2 -> Космические Деньги.
- * СТРОГО: 50 ДНК = 1 Деньги (остаток < 50 остаётся в запасе ДНК!).
+ * СТРОГО: 10 ДНК = 1 Деньги (остаток < 10 остаётся в запасе ДНК!).
  */
 export function convertStage2DnaToMoney(
   stage2DnaReserve: number,
@@ -470,6 +529,7 @@ export interface MissileLevelSpec {
   blastRadius: number;
   speed: number;
   cooldownSec: number;
+  stunDurationSec: number;
   desc: string;
   upgradeCost: EconomyCost | null;
 }
@@ -477,42 +537,46 @@ export interface MissileLevelSpec {
 export const MISSILE_LEVELS: Record<number, MissileLevelSpec> = {
   1: {
     level: 1,
-    name: 'Ракетные поды «Искра» МК-I',
-    damage: 110,
-    blastRadius: 4.8,
-    speed: 54,
+    name: 'Ионные ракеты «Искра» МК-I',
+    damage: 220,
+    blastRadius: 6.2,
+    speed: 56,
     cooldownSec: MISSILE_COOLDOWN_SEC,
-    desc: 'Урон 110 + взрыв 4.8 м · Перезарядка 5.0с',
+    stunDurationSec: PLAYER_MISSILE_STUN_SEC,
+    desc: 'Урон 220 + взрыв 6.2 м · Оглушение 1.0с · КД 5.0с',
     upgradeCost: null,
   },
   2: {
     level: 2,
-    name: 'Ракеты «Оса» МК-II',
-    damage: 165,
-    blastRadius: 6.4,
-    speed: 58,
+    name: 'Плазмо-ракеты «Оса» МК-II',
+    damage: 340,
+    blastRadius: 7.8,
+    speed: 60,
     cooldownSec: MISSILE_COOLDOWN_SEC,
-    desc: 'Урон 165 + взрыв 6.4 м · Повышенный урон по крейсерам',
+    stunDurationSec: PLAYER_MISSILE_STUN_SEC,
+    desc: 'Урон 340 + взрыв 7.8 м · Оглушение 1.0с · Сокрушает крейсеры',
     upgradeCost: { money: 850, resources: { red: 5, blue: 2 } },
   },
   3: {
     level: 3,
-    name: 'Плазмо-торпеды «Шквал» МК-III',
-    damage: 235,
-    blastRadius: 8.2,
-    speed: 63,
+    name: 'Импульс-торпеды «Шквал» МК-III',
+    damage: 490,
+    blastRadius: 9.8,
+    speed: 65,
     cooldownSec: MISSILE_COOLDOWN_SEC,
-    desc: 'Урон 235 + взрыв 8.2 м · Пробивает щиты дредноутов',
+    stunDurationSec: PLAYER_MISSILE_STUN_SEC,
+    desc: 'Урон 490 + взрыв 9.8 м · Оглушение 1.0с · Пробивает щиты дредноутов',
     upgradeCost: { money: 1850, resources: { red: 8, blue: 4, purple: 3 } },
   },
   4: {
     level: 4,
-    name: 'Квантовые торпеды МК-IV',
-    damage: 330,
-    blastRadius: 10.5,
-    speed: 68,
+    name: 'Квантовые торпеды «Нова» МК-IV',
+    damage: 680,
+    blastRadius: 12.5,
+    speed: 70,
     cooldownSec: MISSILE_COOLDOWN_SEC,
-    desc: 'Урон 330 + взрыв 10.5 м · Сокрушительный удар по цитаделям',
+    stunDurationSec: PLAYER_MISSILE_STUN_SEC,
+    desc: 'Урон 680 + взрыв 12.5 м · Оглушение 1.0с · Максимальный удар по боссам',
     upgradeCost: { money: 3400, resources: { red: 12, green: 4, purple: 6 } },
   },
 };

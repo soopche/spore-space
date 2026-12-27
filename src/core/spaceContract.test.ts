@@ -35,9 +35,11 @@ import {
 import {
   DNA_PER_MONEY,
   INITIAL_SPACE_MONEY,
+  MISSILE_LEVELS,
   advanceGalaxyProduction,
   convertStage2DnaToMoney,
   getColonyMiningIntervalSec,
+  getEcosystemMiningBonusSec,
   getFuelTankCapacity,
   getRefuelCost,
   getShipModuleUnlockCost,
@@ -48,6 +50,7 @@ import {
   applyDamageToEnemyShip,
   applyDamageToPlayerVitals,
   computeCityBaseDamageMultiplier,
+  createNeutralTowerVolley,
   createPlayerMissileProjectile,
   getPlanetFlightProfile,
   getTotalWavesForPlanet,
@@ -478,25 +481,25 @@ test('home_resupply #result= updates squad & hero without altering galaxy conque
   assert.equal(second.applied, false);
 });
 
-test('DNA converter strictly exchanges 50 Stage 2 DNA = 1 Space Money with remainder preserved', () => {
-  assert.equal(DNA_PER_MONEY, 50);
+test('DNA converter strictly exchanges 10 Stage 2 DNA = 1 Space Money with remainder preserved', () => {
+  assert.equal(DNA_PER_MONEY, 10);
   const step1 = convertStage2DnaToMoney(175, INITIAL_SPACE_MONEY, 175);
-  assert.equal(step1.convertedDna, 150);
-  assert.equal(step1.moneyGained, 3);
-  assert.equal(step1.nextDnaReserve, 25);
-  assert.equal(step1.nextMoney, INITIAL_SPACE_MONEY + 3);
+  assert.equal(step1.convertedDna, 170);
+  assert.equal(step1.moneyGained, 17);
+  assert.equal(step1.nextDnaReserve, 5);
+  assert.equal(step1.nextMoney, INITIAL_SPACE_MONEY + 17);
 
-  // Меньше 50 ДНК не обменивается
-  const tooSmall = convertStage2DnaToMoney(25, step1.nextMoney, 25);
+  // Меньше 10 ДНК не обменивается
+  const tooSmall = convertStage2DnaToMoney(7, step1.nextMoney, 7);
   assert.equal(tooSmall.convertedDna, 0);
   assert.equal(tooSmall.moneyGained, 0);
-  assert.equal(tooSmall.nextDnaReserve, 25);
+  assert.equal(tooSmall.nextDnaReserve, 7);
 
   const stepBig = convertStage2DnaToMoney(1500, 1000, 500);
   assert.equal(stepBig.convertedDna, 500);
-  assert.equal(stepBig.moneyGained, 10);
+  assert.equal(stepBig.moneyGained, 50);
   assert.equal(stepBig.nextDnaReserve, 1000);
-  assert.equal(stepBig.nextMoney, 1010);
+  assert.equal(stepBig.nextMoney, 1050);
 });
 
 test('Race-wide diplomacy syncs all systems and planets of a race simultaneously', () => {
@@ -531,9 +534,15 @@ test('Race-wide diplomacy syncs all systems and planets of a race simultaneously
   }
 });
 
-test('Slow colony mining (10 min -> 5 min), storageCap, refuel costs, and Tier 2/3 module unlock costs', () => {
-  assert.equal(getColonyMiningIntervalSec(0, 1), 600);
-  assert.equal(getColonyMiningIntervalSec(3, 4), 300);
+test('Faster colony mining (6 min -> 3 min with biosphere bonus), storageCap, refuel costs, and Tier 2/3 unlock costs', () => {
+  assert.equal(getColonyMiningIntervalSec(0, 1, 0, 0, 0), 360);
+  assert.equal(getColonyMiningIntervalSec(3, 4, 3, 3, 2), 180);
+  // Добавление растений, животных и местных жителей ускоряет цикл добычи!
+  const bareT2 = getColonyMiningIntervalSec(2, 2, 0, 0, 0);
+  const lushT2 = getColonyMiningIntervalSec(2, 2, 3, 3, 2);
+  assert.ok(lushT2 < bareT2, `ecosystem should speed up mining (${lushT2}s < ${bareT2}s)`);
+  assert.equal(getEcosystemMiningBonusSec(3, 3, 2), 48);
+
   assert.equal(getFuelTankCapacity(1), 100);
   assert.equal(getFuelTankCapacity(2), 180);
   assert.equal(getFuelTankCapacity(3), 280);
@@ -550,10 +559,10 @@ test('Slow colony mining (10 min -> 5 min), storageCap, refuel costs, and Tier 2
   home.storedResources = 0;
   home.miningProgressSec = 0;
 
-  // Прокручиваем 600 секунд (10 минут) — должно добыться >= 1 единицы ресурса
-  const advanced = advanceGalaxyProduction(save.galaxy, 600);
+  // Прокручиваем 360 секунд (6 минут) — должно добыться >= 1 единицы ресурса
+  const advanced = advanceGalaxyProduction(save.galaxy, 360);
   const minedHome = advanced[0].planets[0];
-  assert.ok(minedHome.storedResources >= 1, 'colony should passively mine at least 1 unit after 600s');
+  assert.ok(minedHome.storedResources >= 1, 'colony should passively mine at least 1 unit after 360s');
   assert.ok(minedHome.storedResources <= minedHome.storageCap);
 
   // Долгое ожидание не превышает склад storageCap
@@ -847,4 +856,119 @@ test('Escalating waves (2..6 ships), Cruisers on Wave 2+, Boss Dreadnought, shie
   assert.ok((missile.blastRadius ?? 0) > 0);
   const steered = stepHomingVelocity(missile.pos, missile.vel, { x: -20, y: 50, z: 15 }, 6.8, 0.1);
   assert.ok(steered.x < missile.vel.x, 'homing missile should curve left toward target at x=-20');
+});
+
+test('Biosphere boosts terraforming T-score, missiles hit harder & stun 1s, neutral elite towers fire dodgeable volleys, and natives spawn only on habitable worlds', () => {
+  // 1. Флора, животные и местные жители реально дают профит к терраформингу (T-уровень растёт)
+  assert.equal(computePlanetTScore(0.4, 0.2, 0, 0, 0), 1);
+  assert.equal(computePlanetTScore(0.4, 0.2, 2, 1, 0), 2);
+  assert.equal(computePlanetTScore(0.4, 0.2, 3, 2, 1), 3);
+
+  // 2. Ракеты игрока бьют сильно (220..680) и оглушают врага на 1.0с (обездвиживают и запрещают стрельбу)
+  assert.ok(MISSILE_LEVELS[1].damage >= 220);
+  assert.equal(MISSILE_LEVELS[1].stunDurationSec, 1.0);
+
+  const save = createDefaultTestSave();
+  const zarkSys = save.galaxy.find((s) => s.factionId === 'zark')!;
+  const zarkPlanet = zarkSys.planets.find((p) => p.factionId === 'zark')!;
+  const profile = getPlanetFlightProfile(zarkPlanet.sizeClass, zarkPlanet.flightRadius);
+  const wave = spawnWaveShipsForPlanet(
+    zarkPlanet,
+    2,
+    3,
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+    profile.defaultAlt,
+    'Зарк',
+    { forceBoss: false },
+  );
+  const missile = createPlayerMissileProjectile(
+    'pm_stun_test',
+    { x: 0, y: 50, z: 0 },
+    wave[0].pos,
+    1,
+    wave[0].id,
+    true,
+  );
+  assert.equal(missile.stunDurationSec, 1.0);
+  assert.ok(missile.damage >= 220);
+
+  const stunnedRes = applyDamageToEnemyShip(wave[0], 50, 1.0);
+  assert.equal(stunnedRes.nextShip.stunTimer, 1.0);
+  const forcedFireShip = { ...stunnedRes.nextShip, fireCooldown: 0, rocketCooldown: 0 };
+  const steppedStun = stepOrbitalShips(
+    [forcedFireShip],
+    { x: 0, y: 1, z: 0 },
+    { x: 0, y: 0, z: 1 },
+    profile.defaultAlt,
+    profile,
+    true,
+    1.0,
+    0.2,
+  );
+  assert.equal(steppedStun.newProjectiles.length, 0, 'stunned enemy ship must not fire');
+  assert.ok((steppedStun.nextShips[0].stunTimer ?? 0) < 1.0 && (steppedStun.nextShips[0].stunTimer ?? 0) > 0.7);
+
+  // 3. Нейтральные заброшенные вышки (усиленная прочность + элитные залпы 2..4 уклоняемых снарядов)
+  const volley3 = createNeutralTowerVolley(
+    'nt_test',
+    { x: 0, y: 40, z: 0 },
+    { x: 0, y: 52, z: 10 },
+    3,
+    true,
+  );
+  assert.equal(volley3.length, 3);
+  for (const shot of volley3) {
+    assert.equal(shot.isNeutralTowerShot, true);
+    const speed = Math.hypot(shot.vel.x, shot.vel.y, shot.vel.z);
+    assert.ok(speed >= 14 && speed <= 18.5, `tower shot speed ${speed} should be dodgeable`);
+  }
+
+  // 4. Разнообразные архетипы животных, размеры, элитные нейтральные вышки и местные жители только на лучших планетах
+  const galaxy = generateGalaxy('Огненный Плавник');
+  const seenArchetypes = new Set<string>();
+  const seenNativeRaces = new Set<string>();
+  let largeAnimalFound = false;
+  let wildTowerCount = 0;
+  let eliteWildTowerCount = 0;
+
+  for (const sys of galaxy) {
+    for (const pl of sys.planets) {
+      const natives = pl.surfaceEntities.filter((e) => e.kind === 'native');
+      if (pl.tScore === 0 && !pl.isHomeworld && pl.biome !== 'lush') {
+        assert.equal(
+          natives.length,
+          0,
+          `barren T0 planet ${pl.name} must NOT spawn local natives`,
+        );
+      }
+      for (const ent of pl.surfaceEntities) {
+        if (ent.kind === 'creature') {
+          if (ent.speciesType) seenArchetypes.add(ent.speciesType);
+          if ((ent.sizeScale ?? 1) >= 1.45) largeAnimalFound = true;
+        }
+        if (ent.kind === 'native' && ent.speciesType) {
+          seenNativeRaces.add(ent.speciesType);
+        }
+        if (ent.kind === 'turret' && pl.owner === 'wild') {
+          wildTowerCount += 1;
+          assert.ok(ent.maxHp >= 280, `wild abandoned tower must have strong HP (${ent.maxHp})`);
+          assert.equal(ent.provoked, false, 'wild tower starts passive until hit');
+          if (ent.isEliteTower) {
+            eliteWildTowerCount += 1;
+            assert.ok(ent.maxHp >= 500, `elite tower HP ${ent.maxHp} >= 500`);
+            assert.ok((ent.salvoCount ?? 1) >= 2 && (ent.salvoCount ?? 1) <= 4);
+          }
+        }
+      }
+    }
+  }
+
+  const homeNatives = galaxy[0].planets[0].surfaceEntities.filter((e) => e.kind === 'native');
+  assert.ok(homeNatives.length >= 2, 'homeworld should have local inhabitants');
+  assert.ok(seenArchetypes.size >= 5, `should spawn diverse animal archetypes, got ${[...seenArchetypes].join(',')}`);
+  assert.ok(seenNativeRaces.size >= 3, `should spawn multiple colorful native races, got ${[...seenNativeRaces].join(',')}`);
+  assert.ok(largeAnimalFound, 'should spawn noticeably larger animals (e.g. mammoth/large deer)');
+  assert.ok(wildTowerCount >= 4, 'wild planets should have abandoned guard towers');
+  assert.ok(eliteWildTowerCount >= 1, 'galaxy should include at least one elite multi-shot guard tower');
 });

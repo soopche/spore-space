@@ -22,14 +22,21 @@ import {
   Fuel,
   ArrowUpCircle,
   Clock,
+  Users,
+  PawPrint,
+  Leaf,
 } from 'lucide-react';
 import {
+  AnimalArchetype,
   CargoItem,
+  NativeRaceType,
   PlanetData,
+  PlanetSurfaceEntity,
   ShipComputedStats,
   ShipConfig,
   clamp,
   computePlanetTScore,
+  getSpeciesArchetypeLabel,
 } from '../core/spaceContract';
 import { BIOME_META, PLANET_SIZE_META, QUEST_META } from '../core/galaxyGenerator';
 import {
@@ -40,7 +47,10 @@ import {
   formatCountdownMMSS,
   getAtmoGunSpec,
   getBoosterSpec,
+  getColonyMiningIntervalSec,
   getColonyUpgradeCost,
+  getEcosystemMiningBonusPct,
+  getEcosystemMiningBonusSec,
   getFuelTankCapacity,
   getLaserSpec,
   getMissileSpec,
@@ -65,6 +75,7 @@ import {
   applyDamageToEnemyShip,
   applyDamageToPlayerVitals,
   computeCityBaseDamageMultiplier,
+  createNeutralTowerVolley,
   createPlayerLaserProjectile,
   createPlayerMissileProjectile,
   createSurfaceAAProjectile,
@@ -94,6 +105,7 @@ import {
 import {
   buildBiomeFloraMesh,
   buildCityBaseMesh,
+  buildLocalNativeMesh,
   buildRelicChestMesh,
   buildSurfaceCreatureMesh,
   buildSurfaceTurretMesh,
@@ -130,7 +142,7 @@ interface PlanetFlightSceneProps {
   hudVisibility: HudVisibilityMode;
   onUpdatePlanet: (updater: (prev: PlanetData) => PlanetData) => void;
   onAddCargo: (item: Omit<CargoItem, 'id' | 'count'>) => void;
-  onConsumeCargo: (kind?: 'flora' | 'creature') => CargoItem | null;
+  onConsumeCargo: (cargoId?: string) => CargoItem | null;
   onAddMoney: (amount: number) => void;
   onAddResource: (type: PlanetData['resourceType'], amount: number) => void;
   onSpendEnergy: (amount: number) => void;
@@ -167,6 +179,12 @@ interface TargetLockHud {
   shield?: number;
   maxShield?: number;
   hostile: boolean;
+  stunned?: boolean;
+}
+
+interface PickupHoverHud {
+  name: string;
+  kind: 'flora' | 'creature' | 'native' | 'relic';
 }
 
 interface ScanLabelHud {
@@ -315,6 +333,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     bossMaxHp: number;
     bossShield: number;
     bossMaxShield: number;
+    bossStunned: boolean;
   }>({
     wave: 1,
     totalWaves: getTotalWavesForPlanet(planet),
@@ -323,15 +342,38 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     bossMaxHp: 0,
     bossShield: 0,
     bossMaxShield: 0,
+    bossStunned: false,
   });
 
-  // Живой прицел под курсором (свободное 3D-прицеливание)
+  // Выбор конкретного существа / растения / жителя для инструмента [5] Высадка
+  const deployableCargo = useMemo(
+    () =>
+      cargo.filter(
+        (c) => (c.kind === 'flora' || c.kind === 'creature' || c.kind === 'native') && c.count > 0,
+      ),
+    [cargo],
+  );
+  const [selectedCargoId, setSelectedCargoId] = useState<string>(
+    () => deployableCargo[0]?.id ?? '',
+  );
+  useEffect(() => {
+    if (deployableCargo.length === 0) {
+      if (selectedCargoId !== '') setSelectedCargoId('');
+    } else if (!deployableCargo.some((c) => c.id === selectedCargoId)) {
+      setSelectedCargoId(deployableCargo[0].id);
+    }
+  }, [deployableCargo, selectedCargoId]);
+  const selectedCargoIdRef = useRef(selectedCargoId);
+  selectedCargoIdRef.current = selectedCargoId;
+
+  // Живой прицел под курсором (свободное 3D-прицеливание + прицел захвата [2])
   const [reticle, setReticle] = useState<{
     x: number;
     y: number;
     visible: boolean;
     lock: TargetLockHud | null;
-  }>({ x: 720, y: 450, visible: false, lock: null });
+    pickup: PickupHoverHud | null;
+  }>({ x: 720, y: 450, visible: false, lock: null, pickup: null });
 
   // Ссылки на актуальные значения для 60 FPS WebGL-цикла
   const planetRef = useRef(planet);
@@ -417,10 +459,12 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     surfaceGroup?: THREE.Group;
     beamMesh?: THREE.Mesh;
     beamRing?: THREE.Mesh;
+    beamTargetPos: THREE.Vector3 | null;
     laserBeamMesh?: THREE.Mesh;
     laserCoreMesh?: THREE.Mesh;
     impactRingMesh?: THREE.Mesh;
     impactCoreMesh?: THREE.Mesh;
+    terraVfxRings: THREE.Mesh[];
     boostTrailMesh?: THREE.Mesh;
     shipRoot?: THREE.Group;
     shipModel?: THREE.Group;
@@ -435,6 +479,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     projectiles: CombatProjectile[];
     explosions: ExplosionVfx[];
     roamingCreatures: Array<{
+      entityId: string;
+      kind: 'creature' | 'native';
+      speciesType?: string;
       group: THREE.Group;
       baseLat: number;
       baseLon: number;
@@ -442,6 +489,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       phase: number;
       speed: number;
       planetR: number;
+      currentPos: THREE.Vector3;
     }>;
     relicPillars: THREE.Object3D[];
     scanRevealTimer: number;
@@ -451,7 +499,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     fuelSyncTimer: number;
     lowFuelToastCooldown: number;
     shieldToastCooldown: number;
+    missToastCooldown: number;
     terraBeamCommitTimer: number;
+    liveTerraTexTimer: number;
     pendingThermoSec: number;
     pendingAtmoSec: number;
     pendingTempDelta: number;
@@ -461,6 +511,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     pointerNdc: THREE.Vector2;
     pointerScreen: { x: number; y: number; inside: boolean };
     pointerTurnPulse: number;
+    cameraPitch: number;
+    cameraPitchSmoothed: number;
     leftMouseHeld: boolean;
     fireCooldown: number;
     missileCooldown: number;
@@ -471,6 +523,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     hudSyncTimer: number;
     vitalsSyncTimer: number;
     currentAimPoint: THREE.Vector3;
+    currentSurfHit: THREE.Vector3 | null;
+    provokedTurretIds: Set<string>;
+    neutralTowerCooldowns: Map<string, number>;
+    turretStunTimers: Map<string, number>;
+    pickupHoverTarget: {
+      id: string;
+      kind: 'flora' | 'creature' | 'native' | 'relic';
+      name: string;
+      pos: THREE.Vector3;
+      ent: PlanetSurfaceEntity;
+    } | null;
     lockedTarget:
       | {
           kind: 'ship';
@@ -480,14 +543,25 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           maxHp: number;
           shield?: number;
           maxShield?: number;
+          stunned?: boolean;
           pos: THREE.Vector3;
         }
-      | { kind: 'turret'; id: string; name: string; hp: number; maxHp: number; pos: THREE.Vector3 }
+      | {
+          kind: 'turret';
+          id: string;
+          name: string;
+          hp: number;
+          maxHp: number;
+          stunned?: boolean;
+          pos: THREE.Vector3;
+        }
       | { kind: 'base'; id: string; name: string; hp: number; maxHp: number; pos: THREE.Vector3 }
       | null;
     maxAniso: number;
     lastTextureKey: string;
   }>({
+    beamTargetPos: null,
+    terraVfxRings: [],
     enemyMeshes: new Map(),
     enemyShips: [],
     waveState: {
@@ -517,7 +591,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     fuelSyncTimer: 0,
     lowFuelToastCooldown: 0,
     shieldToastCooldown: 0,
+    missToastCooldown: 0,
     terraBeamCommitTimer: 0,
+    liveTerraTexTimer: 0,
     pendingThermoSec: 0,
     pendingAtmoSec: 0,
     pendingTempDelta: 0,
@@ -527,6 +603,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     pointerNdc: new THREE.Vector2(0, 0),
     pointerScreen: { x: 720, y: 450, inside: false },
     pointerTurnPulse: 0,
+    cameraPitch: 0.14,
+    cameraPitchSmoothed: 0.14,
     leftMouseHeld: false,
     fireCooldown: 0,
     missileCooldown: 0,
@@ -537,6 +615,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     hudSyncTimer: 0,
     vitalsSyncTimer: 0,
     currentAimPoint: new THREE.Vector3(0, 50, 0),
+    currentSurfHit: null,
+    provokedTurretIds: new Set(),
+    neutralTowerCooldowns: new Map(),
+    turretStunTimers: new Map(),
+    pickupHoverTarget: null,
     lockedTarget: null,
     maxAniso: 4,
     lastTextureKey: '',
@@ -658,7 +741,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const spawnExplosionRef = useRef(spawnExplosion);
   spawnExplosionRef.current = spawnExplosion;
 
-  const triggerBeamVisual = (colorHex: string, duration = 0.45) => {
+  const triggerBeamVisual = (
+    colorHex: string,
+    duration = 0.45,
+    targetWorldPos: THREE.Vector3 | null = null,
+  ) => {
     const { beamMesh, beamRing } = sceneRefs.current;
     if (beamMesh) {
       (beamMesh.material as THREE.MeshBasicMaterial).color.set(colorHex);
@@ -668,6 +755,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       (beamRing.material as THREE.MeshBasicMaterial).color.set(colorHex);
       beamRing.visible = true;
     }
+    sceneRefs.current.beamTargetPos = targetWorldPos ? targetWorldPos.clone() : null;
     sceneRefs.current.beamTimer = duration;
   };
 
@@ -695,7 +783,13 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       callbacksRef.current.onUpdatePlanet((prev) => {
         const nextTemp = Number(clamp(prev.temperature + dTemp, -1, 1).toFixed(3));
         const nextAtmo = Number(clamp(prev.atmosphere + dAtmo, -1, 1).toFixed(3));
-        const nextT = computePlanetTScore(nextTemp, nextAtmo, prev.floraSlots, prev.creatureSlots);
+        const nextT = computePlanetTScore(
+          nextTemp,
+          nextAtmo,
+          prev.floraSlots,
+          prev.creatureSlots,
+          prev.nativeSlots ?? 0,
+        );
         if (nextT > prevT) {
           callbacksRef.current.onGrantShipXp(80, 20);
           callbacksRef.current.onNotify(
@@ -769,6 +863,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       bossMaxHp: boss ? boss.maxHp : 0,
       bossShield: boss ? Math.ceil(boss.shield) : 0,
       bossMaxShield: boss ? boss.maxShield : 0,
+      bossStunned: false,
     });
 
     if (p.factionId && spawned.length > 0) {
@@ -779,14 +874,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
 
       for (const eShip of spawned) {
         const holder = new THREE.Group();
+        let stunRadius = 1.65;
         if (eShip.shipClass === 'boss' || eShip.isBoss) {
           const bossMesh = buildBossDreadnoughtMesh(col1, col2, col3);
           bossMesh.scale.setScalar(0.95);
           holder.add(bossMesh);
+          stunRadius = 4.4;
         } else if (eShip.shipClass === 'cruiser') {
           const cruiserMesh = buildCruiserMesh(col1, col2, col3);
           cruiserMesh.scale.setScalar(0.82);
           holder.add(cruiserMesh);
+          stunRadius = 2.9;
         } else {
           const mesh = buildSpaceshipMesh(raceShipCfg);
           mesh.scale.setScalar(0.55);
@@ -804,6 +902,22 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           halo.rotation.x = Math.PI / 2;
           holder.add(halo);
         }
+
+        // Электрический ореол оглушения от ракет игрока (1.0с)
+        const stunRing = new THREE.Mesh(
+          new THREE.TorusGeometry(stunRadius, 0.12, 8, 24),
+          new THREE.MeshBasicMaterial({
+            color: '#38E8FF',
+            transparent: true,
+            opacity: 0.92,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          }),
+        );
+        stunRing.rotation.x = Math.PI / 2;
+        stunRing.visible = false;
+        holder.add(stunRing);
+        holder.userData.stunRing = stunRing;
 
         holder.position.set(eShip.pos.x, eShip.pos.y, eShip.pos.z);
         enemyGroup.add(holder);
@@ -955,7 +1069,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     );
 
     callbacksRef.current.onNotify(
-      `Ракета ${mSpec.name} запущена! (урон ${mSpec.damage}, сплеш ${mSpec.blastRadius}м, КД ${mSpec.cooldownSec}с)`,
+      `Торпеда ${mSpec.name} запущена! (урон ${mSpec.damage}, сплеш ${mSpec.blastRadius}м, оглушение ${mSpec.stunDurationSec}с)`,
     );
   }, []);
 
@@ -999,34 +1113,73 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     }
 
     if (tool === 2) {
-      // Луч захвата: если на своей планете есть накопленные ресурсы — забирает со склада
-      if (p.owner === 'player' && Math.floor(p.storedResources || 0) > 0) {
-        spaceAudio.playBeam();
-        triggerBeamVisual(RESOURCE_META[p.resourceType].color, 0.65);
-        onHarvestPlanet();
-        return;
-      }
+      // Строгое прицеливание Луча захвата [2]: если не попал по существу/растению/жителю/реликвии — не собирает и не тратит топливо!
+      const ref = sceneRefs.current;
+      const prof = profileRef.current;
+      const pScale = p.sizeClass === 'giant' ? 1.65 : p.sizeClass === 'small' ? 0.96 : 1.22;
 
-      const candidates = p.surfaceEntities.filter((e) => !e.collected && e.kind !== 'turret');
-      if (candidates.length === 0) {
-        onNotify('На поверхности не осталось образцов или сокровищ для луча захвата.');
-        return;
-      }
-
-      const shipVec = latLonToVector3(lat, lon, 1);
-      let best = candidates[0];
-      let bestDist = Infinity;
-      for (const c of candidates) {
-        const d = shipVec.distanceTo(latLonToVector3(c.lat, c.lon, 1));
-        if (d < bestDist) {
-          bestDist = d;
-          best = c;
+      let picked: { ent: PlanetSurfaceEntity; pos: THREE.Vector3 } | null = null;
+      const hover = ref.pickupHoverTarget;
+      if (hover) {
+        const liveEnt = p.surfaceEntities.find((e) => e.id === hover.id && !e.collected);
+        if (liveEnt) {
+          picked = { ent: liveEnt, pos: hover.pos.clone() };
         }
       }
 
+      // Если навели прямо на склад своей колонии (или нажали кнопку «Применить» вне 3D-холста)
+      if (!picked && p.owner === 'player' && Math.floor(p.storedResources || 0) > 0) {
+        const aimRefPt = ref.pointerScreen.inside ? ref.currentSurfHit : _surfPos;
+        if (aimRefPt) {
+          const nearColony = p.pois.some((poi) => {
+            if (poi.kind !== 'colony') return false;
+            const cPos = latLonToVector3(poi.lat, poi.lon, prof.flightRadius);
+            return cPos.distanceTo(aimRefPt) <= 5.2 * pScale;
+          });
+          if (nearColony || !ref.pointerScreen.inside) {
+            spaceAudio.playBeam();
+            triggerBeamVisual(RESOURCE_META[p.resourceType].color, 0.65, aimRefPt);
+            onHarvestPlanet();
+            return;
+          }
+        }
+      }
+
+      // Фоллбэк ТОЛЬКО для нажатия кнопки «Применить» (когда курсор вне 3D-холста) — строго прямо под кораблём (<= 4.2 м)
+      if (!picked && !ref.pointerScreen.inside) {
+        let bestDist = 4.2 * pScale;
+        for (const ent of p.surfaceEntities) {
+          if (ent.collected || ent.kind === 'turret') continue;
+          const rc = ref.roamingCreatures.find((r) => r.entityId === ent.id);
+          const ePos = rc ? rc.currentPos : latLonToVector3(ent.lat, ent.lon, prof.flightRadius);
+          const d = ePos.distanceTo(_surfPos);
+          if (d <= bestDist) {
+            bestDist = d;
+            picked = { ent, pos: ePos.clone() };
+          }
+        }
+      }
+
+      if (!picked) {
+        // Промах: ничего не собирается и топливо НЕ тратится!
+        spaceAudio.playClick();
+        if (ref.currentSurfHit) {
+          triggerBeamVisual('#6E8DA6', 0.22, ref.currentSurfHit);
+        }
+        if (ref.missToastCooldown <= 0) {
+          ref.missToastCooldown = 2.0;
+          onNotify(
+            'Луч захвата: промах — наведите прицел точно на существо, растение, жителя или реликвию.',
+          );
+        }
+        return;
+      }
+
+      const best = picked.ent;
       spaceAudio.playBeam();
-      triggerBeamVisual('#56CFE1', 0.6);
-      sceneRefs.current.fuel = Math.max(0, sceneRefs.current.fuel - 4);
+      triggerBeamVisual(best.kind === 'native' ? '#7CF5C4' : '#56CFE1', 0.6, picked.pos);
+      ref.fuel = Math.max(0, ref.fuel - 3);
+      ref.pickupHoverTarget = null;
 
       onUpdatePlanet((prev) => ({
         ...prev,
@@ -1040,53 +1193,107 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         onAddMoney(320);
         onGrantShipXp(90, 25);
         onNotify(`Сокровище «${best.name}» на борту! (+320 Денег, +90 XP, +25 очк. сборки)`);
-      } else if (best.kind === 'flora' || best.kind === 'creature') {
+      } else if (best.kind === 'flora' || best.kind === 'creature' || best.kind === 'native') {
         onAddCargo({
           kind: best.kind,
           name: best.name,
           biome: p.biome,
           color: best.color,
+          secondaryColor: best.secondaryColor,
+          speciesType: best.speciesType,
+          sizeScale: best.sizeScale,
         });
-        onGrantShipXp(20, 0);
-        onNotify(
-          `Луч захвата: «${best.name}» (${best.kind === 'flora' ? 'флора' : 'существо'}) помещено в трюм.`,
-        );
+        onGrantShipXp(best.kind === 'native' ? 35 : 20, best.kind === 'native' ? 5 : 0);
+        const kindLabel =
+          best.kind === 'flora'
+            ? 'растение'
+            : best.kind === 'native'
+              ? `местный житель · ${getSpeciesArchetypeLabel(best.speciesType)}`
+              : `животное · ${getSpeciesArchetypeLabel(best.speciesType)}`;
+        onNotify(`Луч захвата: «${best.name}» (${kindLabel}) помещено в трюм!`);
       }
       return;
     }
 
     if (tool === 5) {
-      // Высадить флору / существо из трюма
-      const specimen = onConsumeCargo();
+      // Высадить ВЫБРАННОЕ растение / животное / жителя из трюма — даёт профит к терраформингу и ускоряет добычу!
+      const ref = sceneRefs.current;
+      const specimen = onConsumeCargo(selectedCargoIdRef.current || undefined);
       if (!specimen) {
-        onNotify('Трюм пуст! Соберите флору или существ Лучом захвата [2].');
+        onNotify('Трюм пуст! Соберите растения, животных или жителей Лучом захвата [2].');
         return;
       }
+
+      // Высаживаем в точку под курсором (если наведено на планету), иначе под кораблём
+      let deployLat = lat;
+      let deployLon = lon;
+      let beamPt: THREE.Vector3 | null = null;
+      if (ref.pointerScreen.inside && ref.currentSurfHit) {
+        const hitN = ref.currentSurfHit.clone().normalize();
+        const coords = normalToLatLon({ x: hitN.x, y: hitN.y, z: hitN.z });
+        deployLat = coords.lat;
+        deployLon = coords.lon;
+        beamPt = ref.currentSurfHit.clone();
+      }
+
       spaceAudio.playBuildStage();
-      triggerBeamVisual('#54B878', 0.6);
+      triggerBeamVisual(specimen.kind === 'native' ? '#7CF5C4' : '#54B878', 0.62, beamPt);
+
       const nextFlora = specimen.kind === 'flora' ? Math.min(3, p.floraSlots + 1) : p.floraSlots;
       const nextCreatures =
         specimen.kind === 'creature' ? Math.min(3, p.creatureSlots + 1) : p.creatureSlots;
-      const nextT = computePlanetTScore(p.temperature, p.atmosphere, nextFlora, nextCreatures);
+      const nextNatives =
+        specimen.kind === 'native' ? Math.min(2, (p.nativeSlots ?? 0) + 1) : (p.nativeSlots ?? 0);
+      // Высадка жизни мягко стабилизирует климат планеты (8% ближе к идеалу 0,0) и поднимает T-уровень!
+      const nextTempPreview = Number((p.temperature * 0.92).toFixed(3));
+      const nextAtmoPreview = Number((p.atmosphere * 0.92).toFixed(3));
+      const nextT = computePlanetTScore(
+        nextTempPreview,
+        nextAtmoPreview,
+        nextFlora,
+        nextCreatures,
+        nextNatives,
+      );
+      const bonusSec = getEcosystemMiningBonusSec(nextFlora, nextCreatures, nextNatives);
+      const bonusPct = getEcosystemMiningBonusPct(nextFlora, nextCreatures, nextNatives);
+
       onUpdatePlanet((prev) => {
         const nf = specimen.kind === 'flora' ? Math.min(3, prev.floraSlots + 1) : prev.floraSlots;
         const nc =
           specimen.kind === 'creature' ? Math.min(3, prev.creatureSlots + 1) : prev.creatureSlots;
-        const nts = computePlanetTScore(prev.temperature, prev.atmosphere, nf, nc);
+        const nn =
+          specimen.kind === 'native'
+            ? Math.min(2, (prev.nativeSlots ?? 0) + 1)
+            : (prev.nativeSlots ?? 0);
+        const nTemp = Number((prev.temperature * 0.92).toFixed(3));
+        const nAtmo = Number((prev.atmosphere * 0.92).toFixed(3));
+        const nts = computePlanetTScore(nTemp, nAtmo, nf, nc, nn);
+        const entKind: PlanetSurfaceEntity['kind'] =
+          specimen.kind === 'flora'
+            ? 'flora'
+            : specimen.kind === 'native'
+              ? 'native'
+              : 'creature';
         return {
           ...prev,
+          temperature: nTemp,
+          atmosphere: nAtmo,
           floraSlots: nf,
           creatureSlots: nc,
+          nativeSlots: nn,
           tScore: nts,
           surfaceEntities: [
             ...prev.surfaceEntities,
             {
-              id: `planted-${Date.now()}`,
-              kind: specimen.kind === 'flora' ? 'flora' : 'creature',
+              id: `planted-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              kind: entKind,
               name: specimen.name,
-              lat,
-              lon,
+              lat: deployLat,
+              lon: deployLon,
               color: specimen.color,
+              secondaryColor: specimen.secondaryColor,
+              speciesType: specimen.speciesType,
+              sizeScale: specimen.sizeScale,
               collected: false,
               hp: 40,
               maxHp: 40,
@@ -1094,14 +1301,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           ],
         };
       });
+
       if (nextT > p.tScore) {
-        onGrantShipXp(90, 20);
+        onGrantShipXp(95, 22);
         onNotify(
-          `Высажено «${specimen.name}»! Биосфера достигла T${nextT} (+90 XP, +20 очк. сборки).`,
+          `Высажено «${specimen.name}»! Биосфера подняла планету до T${nextT}, добыча ускорена на −${bonusSec}с (+${bonusPct}%)!`,
         );
       } else {
-        onGrantShipXp(25, 5);
-        onNotify(`Высажено «${specimen.name}»! (+25 XP кораблю, +5 очк. сборки).`);
+        onGrantShipXp(30, 5);
+        onNotify(
+          `Высажено «${specimen.name}»! Климат стабилизирован, ускорение добычи: −${bonusSec}с/цикл (+${bonusPct}%).`,
+        );
       }
       return;
     }
@@ -1276,38 +1486,81 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     }
 
     let creatureIdx = 0;
+    let nativeIdx = 0;
     let floraIdx = 0;
     let relicIdx = 0;
     for (const ent of p.surfaceEntities) {
       if (ent.collected) continue;
       let eGroup: THREE.Group;
+      const sizeMul = ent.sizeScale ?? 1.0;
+      const pt = latLonToVector3(ent.lat, ent.lon, planetR - 0.05);
+
       if (ent.kind === 'flora') {
         floraIdx += 1;
         eGroup = buildBiomeFloraMesh(p.biome, ent.color, floraIdx);
       } else if (ent.kind === 'creature') {
         creatureIdx += 1;
-        eGroup = buildSurfaceCreatureMesh(ent.color, creatureIdx);
+        eGroup = buildSurfaceCreatureMesh(
+          ent.color,
+          creatureIdx,
+          ent.speciesType as AnimalArchetype | undefined,
+          ent.secondaryColor,
+        );
         sceneRefs.current.roamingCreatures.push({
+          entityId: ent.id,
+          kind: 'creature',
+          speciesType: ent.speciesType,
           group: eGroup,
           baseLat: ent.lat,
           baseLon: ent.lon,
-          radius: 0.032 + (creatureIdx % 3) * 0.014,
+          radius: ent.speciesType === 'bird' ? 0.06 : 0.032 + (creatureIdx % 3) * 0.014,
           phase: creatureIdx * 1.7,
-          speed: 0.44 + (creatureIdx % 4) * 0.12,
+          speed:
+            ent.speciesType === 'bird'
+              ? 0.78
+              : ent.speciesType === 'mammoth'
+                ? 0.28
+                : 0.44 + (creatureIdx % 4) * 0.12,
           planetR: planetR - 0.04,
+          currentPos: pt.clone(),
+        });
+      } else if (ent.kind === 'native') {
+        nativeIdx += 1;
+        eGroup = buildLocalNativeMesh(
+          (ent.speciesType as NativeRaceType) || 'tribal',
+          ent.color,
+          ent.secondaryColor,
+        );
+        sceneRefs.current.roamingCreatures.push({
+          entityId: ent.id,
+          kind: 'native',
+          speciesType: ent.speciesType,
+          group: eGroup,
+          baseLat: ent.lat,
+          baseLon: ent.lon,
+          radius: 0.026 + (nativeIdx % 3) * 0.01,
+          phase: nativeIdx * 2.1,
+          speed: 0.32 + (nativeIdx % 3) * 0.09,
+          planetR: planetR - 0.04,
+          currentPos: pt.clone(),
         });
       } else if (ent.kind === 'relic') {
         relicIdx += 1;
         eGroup = buildRelicChestMesh(relicIdx);
         sceneRefs.current.relicPillars.push(eGroup);
       } else if (ent.kind === 'turret') {
-        eGroup = buildSurfaceTurretMesh(ent.color || factionCol);
+        const isProvoked = Boolean(ent.provoked) || sceneRefs.current.provokedTurretIds.has(ent.id);
+        eGroup = buildSurfaceTurretMesh(
+          ent.color || factionCol,
+          Boolean(ent.isEliteTower),
+          ent.salvoCount ?? 1,
+          isProvoked,
+        );
       } else {
         eGroup = new THREE.Group();
       }
 
-      eGroup.scale.setScalar(propScale);
-      const pt = latLonToVector3(ent.lat, ent.lon, planetR - 0.05);
+      eGroup.scale.setScalar(propScale * sizeMul);
       alignObjectToSphereNormal(eGroup, pt);
       group.add(eGroup);
     }
@@ -1354,7 +1607,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     scene.add(moon);
 
     const initTex = createPlanetCanvasTexture(initialPlanet, 512, 256, sceneRefs.current.maxAniso);
-    sceneRefs.current.lastTextureKey = `${initialPlanet.id}_${initialPlanet.tScore}_${Math.round(initialPlanet.temperature * 4)}`;
+    sceneRefs.current.lastTextureKey = `${initialPlanet.id}_${initialPlanet.tScore}_${Math.round(initialPlanet.temperature * 8)}_${Math.round(initialPlanet.atmosphere * 8)}`;
 
     const planetMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -1540,10 +1793,35 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     scene.add(impactCoreMesh);
     sceneRefs.current.impactCoreMesh = impactCoreMesh;
 
+    // Кольца стихийного потока для лучей терраформинга (огонь / лёд-шестигранник / ветер / вихрь)
+    const terraVfxRings: THREE.Mesh[] = [];
+    for (let ri = 0; ri < 3; ri++) {
+      const segs = ri === 1 ? 6 : 24;
+      const ringGeo = new THREE.RingGeometry(0.45 + ri * 0.16, 0.72 + ri * 0.2, segs);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: '#FF7A1A',
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const rMesh = new THREE.Mesh(ringGeo, ringMat);
+      rMesh.visible = false;
+      scene.add(rMesh);
+      terraVfxRings.push(rMesh);
+    }
+    sceneRefs.current.terraVfxRings = terraVfxRings;
+
     const initialFlight = createInitialFlightState(0.22, 0.35, initProfile.defaultAlt);
     sceneRefs.current.flight = initialFlight;
     sceneRefs.current.pointerTurnPulse = 0;
     sceneRefs.current.explosions = [];
+    sceneRefs.current.provokedTurretIds = new Set(
+      initialPlanet.surfaceEntities.filter((e) => e.provoked).map((e) => e.id),
+    );
+    sceneRefs.current.neutralTowerCooldowns = new Map();
+    sceneRefs.current.turretStunTimers = new Map();
 
     const enemyShipsGroup = new THREE.Group();
     scene.add(enemyShipsGroup);
@@ -1614,6 +1892,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     let rightDragging = false;
     let rightDragDist = 0;
     let lastX = 0;
+    let lastY = 0;
     const dom = renderer.domElement;
 
     const updatePointerCoords = (clientX: number, clientY: number) => {
@@ -1635,6 +1914,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         rightDragging = true;
         rightDragDist = 0;
         lastX = e.clientX;
+        lastY = e.clientY;
         return;
       }
       if (e.button === 0) {
@@ -1670,7 +1950,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           } else {
             spaceAudio.playBeam();
           }
-        } else if (tool === 3 || sceneRefs.current.lockedTarget !== null) {
+        } else if (tool === 3 || (tool === 1 && sceneRefs.current.lockedTarget !== null)) {
           fireLaserRef.current();
         } else {
           executeToolRef.current();
@@ -1682,12 +1962,20 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       updatePointerCoords(e.clientX, e.clientY);
       if (rightDragging) {
         const dx = e.clientX - lastX;
-        rightDragDist += Math.abs(dx);
+        const dy = e.clientY - lastY;
+        rightDragDist += Math.hypot(dx, dy);
         lastX = e.clientX;
+        lastY = e.clientY;
         sceneRefs.current.pointerTurnPulse = clamp(
           sceneRefs.current.pointerTurnPulse - dx * 0.045,
           -2.4,
           2.4,
+        );
+        // ПКМ вверх/вниз наклоняет камеру вниз к поверхности планеты для удобного обзора!
+        sceneRefs.current.cameraPitch = clamp(
+          sceneRefs.current.cameraPitch + dy * 0.0055,
+          -0.18,
+          0.92,
         );
       }
     };
@@ -1772,6 +2060,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
 
       if (ref.lowFuelToastCooldown > 0) ref.lowFuelToastCooldown = Math.max(0, ref.lowFuelToastCooldown - dt);
       if (ref.shieldToastCooldown > 0) ref.shieldToastCooldown = Math.max(0, ref.shieldToastCooldown - dt);
+      if (ref.missToastCooldown > 0) ref.missToastCooldown = Math.max(0, ref.missToastCooldown - dt);
       if (ref.scanRevealTimer > 0) ref.scanRevealTimer = Math.max(0, ref.scanRevealTimer - dt);
       if (ref.waveBannerTimer > 0) {
         ref.waveBannerTimer = Math.max(0, ref.waveBannerTimer - dt);
@@ -1904,16 +2193,28 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         }
       }
 
+      ref.cameraPitchSmoothed = THREE.MathUtils.damp(
+        ref.cameraPitchSmoothed,
+        ref.cameraPitch,
+        8.5,
+        dt,
+      );
+      const pTilt = ref.cameraPitchSmoothed;
+      const tiltDown = Math.max(0, pTilt);
+
       _camPos
         .copy(_shipPos)
-        .addScaledVector(_up, prof.camUp + (displayAlt - prof.minAlt) * 0.22)
-        .addScaledVector(_forward, -(prof.camBack + (displayAlt - prof.minAlt) * 0.24));
+        .addScaledVector(_up, prof.camUp + (displayAlt - prof.minAlt) * 0.22 + pTilt * 9.5)
+        .addScaledVector(
+          _forward,
+          -(prof.camBack + (displayAlt - prof.minAlt) * 0.24) * (1 - tiltDown * 0.34),
+        );
       camera.position.lerp(_camPos, 1 - Math.exp(-8.0 * dt));
 
       _camLook
         .copy(_shipPos)
-        .addScaledVector(_forward, prof.sizeClass === 'giant' ? 5.2 : 3.4)
-        .addScaledVector(_up, -0.8);
+        .addScaledVector(_forward, (prof.sizeClass === 'giant' ? 5.2 : 3.4) * (1 - tiltDown * 0.55))
+        .addScaledVector(_up, -0.8 - pTilt * 8.2);
       camera.up.lerp(_up, 1 - Math.exp(-8.0 * dt)).normalize();
       camera.lookAt(_camLook);
 
@@ -1943,6 +2244,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               maxHp: eShip.maxHp,
               shield: Math.ceil(eShip.shield),
               maxShield: eShip.maxShield,
+              stunned: (eShip.stunTimer ?? 0) > 0,
               pos: _tmpVec.clone(),
             };
           }
@@ -1953,12 +2255,13 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         curPlanet.sizeClass === 'giant' ? 1.65 : curPlanet.sizeClass === 'small' ? 0.96 : 1.22;
       for (const ent of curPlanet.surfaceEntities) {
         if (ent.collected || ent.kind !== 'turret') continue;
-        const tPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 0.6 * propScale);
+        const tScale = ent.sizeScale ?? 1.0;
+        const tPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 0.65 * propScale * tScale);
         const toCenter = _tmpVec2.copy(tPos).sub(_rayOrigin);
         const proj = toCenter.dot(_rayDir);
         if (proj > 1 && proj < lSpec.range) {
           const perpSq = toCenter.lengthSq() - proj * proj;
-          const hitR = 2.4 * propScale;
+          const hitR = 2.4 * propScale * Math.max(1, tScale * 0.85);
           if (perpSq <= hitR * hitR && proj < bestRayDist) {
             bestRayDist = proj;
             bestLock = {
@@ -1967,6 +2270,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               name: ent.name,
               hp: Math.ceil(ent.hp),
               maxHp: ent.maxHp,
+              stunned: (ref.turretStunTimers.get(ent.id) ?? 0) > 0,
               pos: tPos,
             };
           }
@@ -1997,6 +2301,42 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
 
       ref.lockedTarget = bestLock;
       const surfHits = raycaster.intersectObject(planetMesh, false);
+      ref.currentSurfHit = surfHits.length > 0 ? surfHits[0].point.clone() : null;
+
+      // Точный рейкаст целей Луча захвата [2] (растения, животные, местные жители, реликвии)
+      if (activeToolRef.current === 2 && ref.pointerScreen.inside) {
+        let bestPick: typeof ref.pickupHoverTarget = null;
+        let bestPickDist = Infinity;
+        for (const ent of curPlanet.surfaceEntities) {
+          if (ent.collected || ent.kind === 'turret') continue;
+          const rc = ref.roamingCreatures.find((r) => r.entityId === ent.id);
+          const ePos = rc
+            ? rc.currentPos
+            : latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 0.45 * propScale);
+          // Проверка видимой стороны сферы
+          if (ePos.clone().normalize().dot(_up) < 0.08) continue;
+          const toCenter = _tmpVec2.copy(ePos).sub(_rayOrigin);
+          const proj = toCenter.dot(_rayDir);
+          if (proj > 1 && proj < lSpec.range * 1.15) {
+            const perpSq = toCenter.lengthSq() - proj * proj;
+            const pickR = Math.max(1.85, 2.2 * propScale * (ent.sizeScale ?? 1.0));
+            if (perpSq <= pickR * pickR && proj < bestPickDist) {
+              bestPickDist = proj;
+              bestPick = {
+                id: ent.id,
+                kind: ent.kind,
+                name: ent.name,
+                pos: ePos.clone(),
+                ent,
+              };
+            }
+          }
+        }
+        ref.pickupHoverTarget = bestPick;
+      } else {
+        ref.pickupHoverTarget = null;
+      }
+
       if (bestLock) {
         ref.currentAimPoint.copy(bestLock.pos);
       } else if (surfHits.length > 0 && surfHits[0].distance <= lSpec.range) {
@@ -2005,7 +2345,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         ref.currentAimPoint.copy(_rayOrigin).addScaledVector(_rayDir, lSpec.range * 0.85);
       }
 
-      // Непрерывный огонь лазером [3] или непрерывный луч терраформинга [6] / [7] при удержании ЛКМ
+      // Непрерывный огонь лазером [3] или стихийный луч терраформинга [6] / [7] при удержании ЛКМ
       if (ref.fireCooldown > 0) ref.fireCooldown = Math.max(0, ref.fireCooldown - dt);
       if (ref.missileCooldown > 0) ref.missileCooldown = Math.max(0, ref.missileCooldown - dt);
 
@@ -2024,7 +2364,29 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         const isThermo = holdingThermo;
         const spec = isThermo ? thermoSpecRef.current : atmoSpecRef.current;
         const dirSign = isThermo ? tempDirRef.current : atmoDirRef.current;
-        const beamCol = dirSign > 0 ? spec.beamColorPlus : spec.beamColorMinus;
+
+        // Стихийная палитра лучей: Огонь (+T), Лёд (-T), Ветер/Облака (+Atm), Вакуумный вихрь (-Atm)
+        const beamCol = isThermo
+          ? dirSign > 0
+            ? '#FF4500'
+            : '#38BDF8'
+          : dirSign > 0
+            ? '#2DD4BF'
+            : '#8B5CF6';
+        const coreCol = isThermo
+          ? dirSign > 0
+            ? '#FFE066'
+            : '#ECFEFF'
+          : dirSign > 0
+            ? '#D1FAE5'
+            : '#EDE9FE';
+        const ringCol = isThermo
+          ? dirSign > 0
+            ? '#FF7A00'
+            : '#A5F3FC'
+          : dirSign > 0
+            ? '#5EEAD4'
+            : '#C4B5FD';
 
         if (isThermo) {
           ref.pendingThermoSec += dt;
@@ -2038,53 +2400,128 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           ref.liveAtmo = clamp(ref.liveAtmo + dVal, -1, 1);
         }
 
-        // Отрисовка мощного непрерывного терраформ-луча прямо на поверхность планеты (Панель 1!)
         const muzzle = _tmpVec.copy(shipRoot.position).addScaledVector(_forward, 1.05);
         const targetPt = surfHits.length > 0 ? surfHits[0].point : _surfPos;
         const dist = Math.max(1.0, muzzle.distanceTo(targetPt));
         const dir = _move.copy(targetPt).sub(muzzle).normalize();
         const mid = new THREE.Vector3().copy(muzzle).lerp(targetPt, 0.5);
         const beamQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-        const pulse = 1.0 + Math.sin(elapsed * 24) * 0.16;
+        const pulse = isThermo && dirSign > 0
+          ? 1.05 + Math.sin(elapsed * 36) * 0.24
+          : 1.0 + Math.sin(elapsed * 20) * 0.14;
 
         if (ref.laserBeamMesh) {
           ref.laserBeamMesh.position.copy(mid);
-          ref.laserBeamMesh.scale.set(1.35 * pulse, dist, 1.35 * pulse);
+          ref.laserBeamMesh.scale.set(1.42 * pulse, dist, 1.42 * pulse);
           ref.laserBeamMesh.quaternion.copy(beamQuat);
           (ref.laserBeamMesh.material as THREE.MeshBasicMaterial).color.set(beamCol);
           ref.laserBeamMesh.visible = true;
         }
         if (ref.laserCoreMesh) {
           ref.laserCoreMesh.position.copy(mid);
-          ref.laserCoreMesh.scale.set(0.95 * pulse, dist, 0.95 * pulse);
+          ref.laserCoreMesh.scale.set(0.92 * pulse, dist, 0.92 * pulse);
           ref.laserCoreMesh.quaternion.copy(beamQuat);
-          (ref.laserCoreMesh.material as THREE.MeshBasicMaterial).color.set('#FFFFFF');
+          (ref.laserCoreMesh.material as THREE.MeshBasicMaterial).color.set(coreCol);
           ref.laserCoreMesh.visible = true;
         }
+
+        // Анимация стихийных колец вдоль луча (Огонь/Лёд/Ветер летят вниз; Вакуум тянет вихрем вверх!)
+        const ringQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+        const isVacuumSiphon = !isThermo && dirSign < 0;
+        const isFrostBeam = isThermo && dirSign < 0;
+        for (let ri = 0; ri < ref.terraVfxRings.length; ri++) {
+          const rMesh = ref.terraVfxRings[ri];
+          const phase = (elapsed * (isVacuumSiphon ? 1.55 : 1.85) + ri / 3) % 1;
+          const tAlong = isVacuumSiphon ? 1 - phase : phase;
+          rMesh.position.copy(muzzle).lerp(targetPt, tAlong);
+          rMesh.quaternion.copy(ringQuat);
+          if (isFrostBeam) {
+            rMesh.rotateZ(elapsed * 3.2 + ri);
+          } else if (!isThermo) {
+            rMesh.rotateZ(elapsed * (isVacuumSiphon ? -5.0 : 2.6) + ri);
+          }
+          const rScale = isVacuumSiphon
+            ? 0.55 + (1 - phase) * 1.45
+            : 0.65 + phase * (isThermo && dirSign > 0 ? 1.65 : 1.35);
+          rMesh.scale.setScalar(rScale);
+          const rMat = rMesh.material as THREE.MeshBasicMaterial;
+          rMat.color.set(ringCol);
+          rMat.opacity = Math.sin(phase * Math.PI) * 0.88;
+          rMesh.visible = true;
+        }
+
         if (ref.impactRingMesh && ref.impactCoreMesh) {
           const hitNorm = targetPt.clone().normalize();
           ref.impactRingMesh.position.copy(targetPt).addScaledVector(hitNorm, 0.28);
           ref.impactRingMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), hitNorm);
-          ref.impactRingMesh.scale.setScalar(1.25 + Math.sin(elapsed * 18) * 0.25);
+          ref.impactRingMesh.scale.setScalar(1.32 + Math.sin(elapsed * 18) * 0.28);
           (ref.impactRingMesh.material as THREE.MeshBasicMaterial).color.set(beamCol);
-          (ref.impactRingMesh.material as THREE.MeshBasicMaterial).opacity = 0.92;
+          (ref.impactRingMesh.material as THREE.MeshBasicMaterial).opacity = 0.94;
           ref.impactRingMesh.visible = true;
 
           ref.impactCoreMesh.position.copy(targetPt).addScaledVector(hitNorm, 0.22);
-          ref.impactCoreMesh.scale.setScalar(1.1 + Math.sin(elapsed * 22) * 0.18);
-          (ref.impactCoreMesh.material as THREE.MeshBasicMaterial).color.set(beamCol);
+          ref.impactCoreMesh.scale.setScalar(1.15 + Math.sin(elapsed * 24) * 0.2);
+          (ref.impactCoreMesh.material as THREE.MeshBasicMaterial).color.set(coreCol);
           ref.impactCoreMesh.visible = true;
           ref.impactTimer = 0.28;
         }
         ref.laserVisualTimer = 0.12;
+
+        // Плавное живое обновление атмосферного ореола и промежуточных циклов текстуры прямо во время луча!
+        if (ref.atmoMesh) {
+          const aMat = ref.atmoMesh.material as THREE.ShaderMaterial;
+          if (aMat.uniforms?.uColor && aMat.uniforms?.uIntensity) {
+            const targetAtmoCol =
+              ref.liveTemp > 0.35
+                ? new THREE.Color('#F59E0B')
+                : ref.liveTemp < -0.35
+                  ? new THREE.Color('#93E5FF')
+                  : new THREE.Color('#69D2F5');
+            aMat.uniforms.uColor.value.lerp(targetAtmoCol, Math.min(1, dt * 3.5));
+            aMat.uniforms.uIntensity.value = clamp(
+              0.24 + (ref.liveAtmo + 1) * 0.28 + curPlanet.tScore * 0.08,
+              0.16,
+              0.96,
+            );
+          }
+        }
+        ref.liveTerraTexTimer += dt;
+        if (ref.liveTerraTexTimer >= 0.42 && ref.planetMesh) {
+          ref.liveTerraTexTimer = 0;
+          const liveKey = `${curPlanet.id}_${curPlanet.tScore}_${Math.round(ref.liveTemp * 8)}_${Math.round(ref.liveAtmo * 8)}`;
+          if (liveKey !== ref.lastTextureKey) {
+            ref.lastTextureKey = liveKey;
+            const pMat = ref.planetMesh.material as THREE.MeshStandardMaterial;
+            const oldMap = pMat.map;
+            pMat.map = createPlanetCanvasTexture(
+              {
+                seed: curPlanet.seed,
+                biome: curPlanet.biome,
+                tScore: curPlanet.tScore,
+                temperature: ref.liveTemp,
+                atmosphere: ref.liveAtmo,
+              },
+              512,
+              256,
+              ref.maxAniso,
+            );
+            pMat.needsUpdate = true;
+            oldMap?.dispose();
+          }
+        }
 
         ref.terraBeamCommitTimer += dt;
         if (ref.terraBeamCommitTimer >= 0.35) {
           ref.terraBeamCommitTimer = 0;
           flushTerraRef.current();
         }
-      } else if (ref.leftMouseHeld && activeToolRef.current === 3 && ref.fireCooldown <= 0) {
-        fireLaserRef.current();
+      } else {
+        for (const rMesh of ref.terraVfxRings) {
+          if (rMesh.visible) rMesh.visible = false;
+        }
+        if (ref.leftMouseHeld && activeToolRef.current === 3 && ref.fireCooldown <= 0) {
+          fireLaserRef.current();
+        }
       }
 
       if (ref.laserVisualTimer > 0 && !holdingThermo && !holdingAtmo) {
@@ -2180,22 +2617,46 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         ref.explosions = nextExps;
       }
 
-      // Анимация бродячих 3D-зверей (с ходьбой лап!) и мерцающих лучей сокровищ
+      // Анимация бродячих животных (обезьяны, змеи, птицы, крабы, мамонты, олени) и местных жителей!
       for (const cr of ref.roamingCreatures) {
         const ang = elapsed * cr.speed + cr.phase;
         const curLat = cr.baseLat + Math.sin(ang) * cr.radius;
         const curLon = cr.baseLon + Math.cos(ang * 0.85) * cr.radius;
-        const bob = Math.abs(Math.sin(elapsed * 5.6 + cr.phase)) * 0.07;
+        const isBird = cr.speciesType === 'bird';
+        const isSnake = cr.speciesType === 'snake';
+        const bob = isBird
+          ? 0.55 + Math.sin(elapsed * 4.2 + cr.phase) * 0.24
+          : isSnake
+            ? 0
+            : Math.abs(Math.sin(elapsed * 5.6 + cr.phase)) * 0.065;
         const posVec = latLonToVector3(curLat, curLon, cr.planetR + bob);
+        cr.currentPos.copy(posVec);
         alignObjectToSphereNormal(cr.group, posVec);
 
         const legs = cr.group.userData.legs as THREE.Object3D[] | undefined;
-        if (legs && legs.length >= 4) {
+        if (legs && legs.length > 0) {
           const swing = Math.sin(elapsed * 7.2 + cr.phase) * 0.42;
-          legs[0].rotation.x = swing;
-          legs[3].rotation.x = swing;
-          legs[1].rotation.x = -swing;
-          legs[2].rotation.x = -swing;
+          for (let li = 0; li < legs.length; li++) {
+            legs[li].rotation.x = li % 2 === 0 ? swing : -swing;
+          }
+        }
+        const arms = cr.group.userData.arms as THREE.Object3D[] | undefined;
+        if (arms && arms.length >= 2) {
+          const aSwing = Math.sin(elapsed * 6.4 + cr.phase) * 0.38;
+          arms[0].rotation.x = -aSwing;
+          arms[1].rotation.x = aSwing;
+        }
+        const wings = cr.group.userData.wings as THREE.Object3D[] | undefined;
+        if (wings && wings.length >= 2) {
+          const flap = Math.sin(elapsed * 13.0 + cr.phase) * 0.55;
+          wings[0].rotation.z = flap;
+          wings[1].rotation.z = -flap;
+        }
+        const segments = cr.group.userData.segments as THREE.Object3D[] | undefined;
+        if (segments && segments.length > 0) {
+          for (let si = 0; si < segments.length; si++) {
+            segments[si].position.x = Math.sin(elapsed * 6.5 - si * 0.85 + cr.phase) * 0.14;
+          }
         }
       }
       for (let ri = 0; ri < ref.relicPillars.length; ri++) {
@@ -2211,7 +2672,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         }
       }
 
-      // 3. ОРБИТАЛЬНЫЕ ВОЛНЫ КОРАБЛЕЙ (Истребители, Крейсеры 2.2x, Босс-флагман!)
+      // 3. ОРБИТАЛЬНЫЕ ВОЛНЫ КОРАБЛЕЙ (Истребители, Крейсеры 2.2x, Босс-флагман + визуал оглушения!)
       if (ref.enemyShips.length > 0) {
         const { nextShips, newProjectiles } = stepOrbitalShips(
           ref.enemyShips,
@@ -2234,7 +2695,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           aliveIds.add(eShip.id);
           const holder = ref.enemyMeshes.get(eShip.id);
           if (holder) {
-            holder.position.set(eShip.pos.x, eShip.pos.y, eShip.pos.z);
+            const isStunned = (eShip.stunTimer ?? 0) > 0;
+            const jitter = isStunned ? Math.sin(elapsed * 55 + eShip.orbitPhase) * 0.16 : 0;
+            holder.position.set(eShip.pos.x + jitter, eShip.pos.y, eShip.pos.z - jitter);
             _enemyUp.set(eShip.pos.x, eShip.pos.y, eShip.pos.z).normalize();
             _enemyFwd.set(eShip.forward.x, eShip.forward.y, eShip.forward.z).normalize();
             const fd = _enemyFwd.dot(_enemyUp);
@@ -2245,8 +2708,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               _targetQuat.setFromRotationMatrix(_rotMat);
               holder.quaternion.slerp(_targetQuat, 1 - Math.exp(-10 * dt));
             }
+            const stunRing = holder.userData.stunRing as THREE.Mesh | undefined;
+            if (stunRing) {
+              stunRing.visible = isStunned;
+              if (isStunned) {
+                stunRing.rotation.z += dt * 9.5;
+                const sp = 0.94 + Math.sin(elapsed * 32) * 0.12;
+                stunRing.scale.setScalar(sp);
+              }
+            }
             if ((eShip.shipClass === 'boss' || eShip.shipClass === 'cruiser') && holder.children[0]) {
-              animateShipThrusters(holder.children[0] as THREE.Group, elapsed, 1.55);
+              animateShipThrusters(holder.children[0] as THREE.Group, elapsed, isStunned ? 0.18 : 1.55);
             }
           }
         }
@@ -2268,13 +2740,23 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         }
       }
 
-      // 4. ОГОНЬ ПВО С ПОВЕРХНОСТИ (снизу вверх по кораблю игрока при войне)
+      // 4. ОГОНЬ ПВО С ПОВЕРХНОСТИ (враждебные ПВО + спровоцированные нейтральные / усиленные вышки!)
+      for (const [tid, st] of ref.turretStunTimers.entries()) {
+        const nextSt = st - dt;
+        if (nextSt <= 0) ref.turretStunTimers.delete(tid);
+        else ref.turretStunTimers.set(tid, nextSt);
+      }
+
       ref.aaCooldown -= dt;
       if (isHostileRef.current && ref.aaCooldown <= 0) {
         ref.aaCooldown = prof.aaFireInterval;
         const aaOrigins: THREE.Vector3[] = [];
         for (const ent of curPlanet.surfaceEntities) {
-          if (!ent.collected && ent.kind === 'turret') {
+          if (
+            !ent.collected &&
+            ent.kind === 'turret' &&
+            (ref.turretStunTimers.get(ent.id) ?? 0) <= 0
+          ) {
             aaOrigins.push(latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 0.9 * propScale));
           }
         }
@@ -2297,6 +2779,42 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               ),
             );
             shots += 1;
+          }
+        }
+      }
+
+      // Спровоцированные нейтральные / заброшенные вышки: пассивны до выстрела игрока, затем бьют 1–4 снарядами (уклоняемыми!)
+      if (!curPlanet.factionId || curPlanet.owner === 'wild') {
+        for (const ent of curPlanet.surfaceEntities) {
+          if (ent.collected || ent.kind !== 'turret') continue;
+          const isProvoked = Boolean(ent.provoked) || ref.provokedTurretIds.has(ent.id);
+          if (!isProvoked) continue;
+          if ((ref.turretStunTimers.get(ent.id) ?? 0) > 0) continue;
+
+          const curCd = (ref.neutralTowerCooldowns.get(ent.id) ?? 0.5) - dt;
+          if (curCd > 0) {
+            ref.neutralTowerCooldowns.set(ent.id, curCd);
+            continue;
+          }
+          const tScale = ent.sizeScale ?? 1.0;
+          const origin = latLonToVector3(
+            ent.lat,
+            ent.lon,
+            prof.flightRadius + 1.15 * propScale * tScale,
+          );
+          if (origin.distanceTo(_shipPos) <= prof.turretRange * 1.18) {
+            const salvo = ent.salvoCount ?? 1;
+            const volley = createNeutralTowerVolley(
+              `nt_${ent.id}_${Date.now()}`,
+              { x: origin.x, y: origin.y, z: origin.z },
+              { x: _shipPos.x, y: _shipPos.y, z: _shipPos.z },
+              salvo,
+              Boolean(ent.isEliteTower),
+            );
+            ref.projectiles.push(...volley);
+            ref.neutralTowerCooldowns.set(ent.id, ent.isEliteTower ? 2.15 : 2.4);
+          } else {
+            ref.neutralTowerCooldowns.set(ent.id, 0.5);
           }
         }
       }
@@ -2389,17 +2907,18 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               if (eShip.factionId && !isHostileRef.current) {
                 callbacksRef.current.onTriggerRaceWar(eShip.factionId);
               }
-              const { nextShip, destroyed } = applyDamageToEnemyShip(eShip, proj.damage);
+              const stunSec = proj.stunDurationSec ?? (proj.isMissile ? 1.0 : 0);
+              const { nextShip, destroyed } = applyDamageToEnemyShip(eShip, proj.damage, stunSec);
               ref.enemyShips[si] = nextShip;
               if (destroyed) handleShipDestroyed(nextShip);
 
-              // Сплеш-урон по области для ракет!
+              // Сплеш-урон + оглушение 1с по области для ракет игрока!
               if (proj.isMissile && (proj.blastRadius ?? 0) > 0) {
-                const blastR = proj.blastRadius ?? 5.5;
+                const blastR = proj.blastRadius ?? 6.2;
                 spawnExplosionRef.current(
                   new THREE.Vector3(nextPos.x, nextPos.y, nextPos.z),
-                  '#FF8C1A',
-                  1.9,
+                  '#38E8FF',
+                  2.25,
                 );
                 for (let oi = 0; oi < ref.enemyShips.length; oi++) {
                   if (oi === si || !ref.enemyShips[oi].alive) continue;
@@ -2410,7 +2929,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     o.pos.z - nextPos.z,
                   );
                   if (d <= blastR) {
-                    const splashRes = applyDamageToEnemyShip(o, Math.round(proj.damage * 0.6));
+                    const splashRes = applyDamageToEnemyShip(
+                      o,
+                      Math.round(proj.damage * 0.65),
+                      stunSec,
+                    );
                     ref.enemyShips[oi] = splashRes.nextShip;
                     if (splashRes.destroyed) handleShipDestroyed(splashRes.nextShip);
                   }
@@ -2420,46 +2943,98 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             }
           }
 
-          // 5b. Попадание по наземным ПВО-турелям периметра
+          // 5b. Попадание по наземным ПВО-турелям и нейтральным / усиленным вышкам
           if (!consumed) {
             const aliveAaBefore = curPlanet.surfaceEntities.filter(
               (e) => !e.collected && e.kind === 'turret',
             ).length;
+            const isWildPlanet = !curPlanet.factionId || curPlanet.owner === 'wild';
+
             for (const ent of curPlanet.surfaceEntities) {
               if (ent.collected || ent.kind !== 'turret') continue;
-              const tPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 0.6 * propScale);
+              const tScale = ent.sizeScale ?? 1.0;
+              const tPos = latLonToVector3(
+                ent.lat,
+                ent.lon,
+                prof.flightRadius + 0.65 * propScale * tScale,
+              );
               if (
                 segmentHitsSphere(
                   prevPos,
                   nextPos,
                   { x: tPos.x, y: tPos.y, z: tPos.z },
-                  1.9 * propScale + proj.radius,
+                  1.95 * propScale * Math.max(1, tScale * 0.85) + proj.radius,
                 )
               ) {
                 consumed = true;
                 if (curPlanet.factionId && !isHostileRef.current) {
                   callbacksRef.current.onTriggerRaceWar(curPlanet.factionId);
                 }
+                if (proj.isMissile) {
+                  ref.turretStunTimers.set(ent.id, proj.stunDurationSec ?? 1.0);
+                  spawnExplosionRef.current(tPos, '#38E8FF', 1.65);
+                }
+
+                const wasProvoked = Boolean(ent.provoked) || ref.provokedTurretIds.has(ent.id);
+                if (isWildPlanet && !wasProvoked) {
+                  ref.provokedTurretIds.add(ent.id);
+                  ref.neutralTowerCooldowns.set(ent.id, 0.75);
+                  callbacksRef.current.onNotify(
+                    ent.isEliteTower
+                      ? `Внимание! «${ent.name}» активировалась (залп ×${ent.salvoCount ?? 3}) — уклоняйтесь от плазмы!`
+                      : `Внимание! «${ent.name}» активировалась и открыла ответный огонь — уклоняйтесь!`,
+                  );
+                }
+
                 const rem = ent.hp - proj.damage;
                 if (rem <= 0) {
-                  spawnExplosionRef.current(tPos, '#FF7D45', 1.6);
-                  callbacksRef.current.onAddMoney(160);
-                  callbacksRef.current.onAddResource(curPlanet.resourceType, 1);
-                  callbacksRef.current.onGrantShipXp(55, 10);
-                  if (aliveAaBefore <= 1) {
+                  ref.provokedTurretIds.delete(ent.id);
+                  ref.neutralTowerCooldowns.delete(ent.id);
+                  ref.turretStunTimers.delete(ent.id);
+                  if (isWildPlanet && ent.isEliteTower) {
+                    spawnExplosionRef.current(tPos, '#F5C242', 2.45);
+                    callbacksRef.current.onAddMoney(680);
+                    callbacksRef.current.onAddResource(curPlanet.resourceType, 4);
+                    callbacksRef.current.onAddResource('purple', 1);
+                    callbacksRef.current.onGrantShipXp(170, 35);
                     callbacksRef.current.onNotify(
-                      'Все башни ПВО уничтожены! Энергощит Главной Цитадели снят — атакуйте базу!',
+                      `Усиленная вышка «${ent.name}» уничтожена! (+680 Д., +4 рес., +1 Квант, +170 XP, +35 очк. сборки)`,
+                    );
+                  } else if (isWildPlanet) {
+                    spawnExplosionRef.current(tPos, '#FF8C1A', 1.85);
+                    callbacksRef.current.onAddMoney(300);
+                    callbacksRef.current.onAddResource(curPlanet.resourceType, 2);
+                    callbacksRef.current.onGrantShipXp(90, 15);
+                    callbacksRef.current.onNotify(
+                      `Заброшенная вышка «${ent.name}» уничтожена! (+300 Д., +2 рес., +90 XP, +15 очк. сборки)`,
                     );
                   } else {
-                    callbacksRef.current.onNotify(
-                      `Уничтожена «${ent.name}»! Осталось ПВО: ${aliveAaBefore - 1}`,
-                    );
+                    spawnExplosionRef.current(tPos, '#FF7D45', 1.6);
+                    callbacksRef.current.onAddMoney(160);
+                    callbacksRef.current.onAddResource(curPlanet.resourceType, 1);
+                    callbacksRef.current.onGrantShipXp(55, 10);
+                    if (aliveAaBefore <= 1) {
+                      callbacksRef.current.onNotify(
+                        'Все башни ПВО уничтожены! Энергощит Главной Цитадели снят — атакуйте базу!',
+                      );
+                    } else {
+                      callbacksRef.current.onNotify(
+                        `Уничтожена «${ent.name}»! Осталось ПВО: ${aliveAaBefore - 1}`,
+                      );
+                    }
                   }
                 }
                 callbacksRef.current.onUpdatePlanet((prev) => ({
                   ...prev,
                   surfaceEntities: prev.surfaceEntities.map((e) =>
-                    e.id === ent.id ? { ...e, hp: Math.max(0, rem), collected: rem <= 0 } : e,
+                    e.id === ent.id
+                      ? {
+                          ...e,
+                          hp: Math.max(0, rem),
+                          collected: rem <= 0,
+                          provoked: isWildPlanet ? true : e.provoked,
+                        }
+                      : e,
                   ),
                 }));
                 break;
@@ -2574,9 +3149,30 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             if (updatedProj.isHeavyRocket) {
               pMesh = buildHeavyRocketMesh(updatedProj.color);
             } else if (updatedProj.isMissile) {
-              const missileGrp = buildMissileMesh(updatedProj.color);
-              missileGrp.scale.setScalar(updatedProj.from === 'player' ? 1.2 : 1.45);
+              const missileGrp = buildMissileMesh(updatedProj.color, updatedProj.from === 'player');
+              missileGrp.scale.setScalar(updatedProj.from === 'player' ? 1.42 : 1.45);
               pMesh = missileGrp;
+            } else if (updatedProj.isNeutralTowerShot) {
+              // Крупный яркий плазменный шар вышки (хорошо виден в полёте, чтобы уклоняться!)
+              const orbGrp = new THREE.Group();
+              const core = new THREE.Mesh(
+                sharedBoltGeo,
+                new THREE.MeshBasicMaterial({ color: '#FFF4C2' }),
+              );
+              core.scale.setScalar(1.05);
+              const aura = new THREE.Mesh(
+                sharedBoltGeo,
+                new THREE.MeshBasicMaterial({
+                  color: updatedProj.color,
+                  transparent: true,
+                  opacity: 0.72,
+                  blending: THREE.AdditiveBlending,
+                  depthWrite: false,
+                }),
+              );
+              aura.scale.setScalar(1.9);
+              orbGrp.add(core, aura);
+              pMesh = orbGrp;
             } else {
               const boltMesh = new THREE.Mesh(
                 sharedBoltGeo,
@@ -2615,19 +3211,26 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         callbacksRef.current.onSyncShipVitals(ref.vitals.hullHp, ref.vitals.shield);
       }
 
-      // Луч инструмента (сканер/захват/высадка)
-      if (isDescendingRef.current) ref.beamTimer = 0.5;
+      // Луч инструмента (сканер/захват/высадка — бьёт строго в выбранную цель!)
+      if (isDescendingRef.current) {
+        ref.beamTimer = 0.5;
+        ref.beamTargetPos = null;
+      }
       if (ref.beamTimer > 0) {
         ref.beamTimer -= dt;
-        const distToSurf = _shipPos.distanceTo(_surfPos);
+        const targetPos = ref.beamTargetPos ?? _surfPos;
+        const distToTarget = Math.max(0.8, _shipPos.distanceTo(targetPos));
+        const bDir = _tmpVec.copy(_shipPos).sub(targetPos).normalize();
+        const tNorm = _tmpVec2.copy(targetPos).normalize();
+
         beamMesh.visible = true;
-        beamMesh.position.copy(_shipPos).lerp(_surfPos, 0.5);
-        beamMesh.scale.set(1, distToSurf, 1);
-        beamMesh.quaternion.setFromUnitVectors(_move.set(0, 1, 0), _up);
+        beamMesh.position.copy(_shipPos).lerp(targetPos, 0.5);
+        beamMesh.scale.set(1, distToTarget, 1);
+        beamMesh.quaternion.setFromUnitVectors(_move.set(0, 1, 0), bDir);
 
         beamRing.visible = true;
-        beamRing.position.copy(_surfPos).addScaledVector(_up, 0.14);
-        beamRing.quaternion.setFromUnitVectors(_move.set(0, 0, 1), _up);
+        beamRing.position.copy(targetPos).addScaledVector(tNorm, 0.16);
+        beamRing.quaternion.setFromUnitVectors(_move.set(0, 0, 1), tNorm);
         beamRing.scale.setScalar(0.92 + Math.sin(elapsed * 16) * 0.15);
       } else {
         beamMesh.visible = false;
@@ -2658,9 +3261,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           bossMaxHp: aliveBoss ? aliveBoss.maxHp : 0,
           bossShield: aliveBoss ? Math.max(0, Math.ceil(aliveBoss.shield)) : 0,
           bossMaxShield: aliveBoss ? aliveBoss.maxShield : 0,
+          bossStunned: Boolean(aliveBoss && (aliveBoss.stunTimer ?? 0) > 0),
         });
 
         const lk = ref.lockedTarget;
+        const pk = ref.pickupHoverTarget;
         setReticle({
           x: ref.pointerScreen.x,
           y: ref.pointerScreen.y,
@@ -2674,11 +3279,13 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                 shield: lk.kind === 'ship' ? lk.shield : undefined,
                 maxShield: lk.kind === 'ship' ? lk.maxShield : undefined,
                 hostile: isHostileRef.current || lk.kind !== 'ship',
+                stunned: lk.kind !== 'base' ? lk.stunned : false,
               }
             : null,
+          pickup: pk ? { name: pk.name, kind: pk.kind } : null,
         });
 
-        // Проекция HTML-меток сканера (Панель 3: Город-база, Существа, Реликвии)
+        // Проекция HTML-меток сканера (Город-база, Существа, Местные жители, Вышки, Реликвии)
         if (ref.scanRevealTimer > 0 || activeToolRef.current === 1) {
           const w = container.clientWidth;
           const h = container.clientHeight;
@@ -2689,9 +3296,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             color: string,
             worldPos: THREE.Vector3,
           ) => {
-            if (labels.length >= 7) return;
-            // Проверяем, что объект на видимой стороне планеты
-            if (worldPos.clone().normalize().dot(_up) < 0.25) return;
+            if (labels.length >= 9) return;
+            if (worldPos.clone().normalize().dot(_up) < 0.22) return;
             _projVec.copy(worldPos).project(camera);
             if (_projVec.z < -1 || _projVec.z > 1) return;
             const sx = (_projVec.x * 0.5 + 0.5) * w;
@@ -2713,12 +3319,28 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           }
           for (const ent of curPlanet.surfaceEntities) {
             if (ent.collected) continue;
+            const rc = ref.roamingCreatures.find((r) => r.entityId === ent.id);
             if (ent.kind === 'relic') {
               const rPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 2.4 * propScale);
               tryProject(ent.id, `Реликвия: ${ent.name}`, '#F5C242', rPos);
+            } else if (ent.kind === 'native') {
+              const nPos = rc
+                ? rc.currentPos.clone().addScaledVector(rc.currentPos.clone().normalize(), 1.6 * propScale)
+                : latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 1.6 * propScale);
+              tryProject(ent.id, `Житель: ${ent.name}`, '#7CF5C4', nPos);
             } else if (ent.kind === 'creature') {
-              const cPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 1.5 * propScale);
-              tryProject(ent.id, `Существо: ${ent.name}`, '#54B878', cPos);
+              const cPos = rc
+                ? rc.currentPos.clone().addScaledVector(rc.currentPos.clone().normalize(), 1.5 * propScale)
+                : latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 1.5 * propScale);
+              tryProject(ent.id, `${ent.name}`, '#54B878', cPos);
+            } else if (ent.kind === 'turret' && (!curPlanet.factionId || curPlanet.owner === 'wild')) {
+              const tPos = latLonToVector3(ent.lat, ent.lon, prof.flightRadius + 2.1 * propScale);
+              tryProject(
+                ent.id,
+                ent.isEliteTower ? `★ ${ent.name} (${Math.ceil(ent.hp)} HP)` : `${ent.name}`,
+                ent.isEliteTower ? '#F5C242' : '#FFB74D',
+                tPos,
+              );
             }
           }
           setScanLabels(labels);
@@ -2772,7 +3394,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       rebuildSurfaceProps(ref.surfaceGroup, planet);
     }
 
-    const texKey = `${planet.id}_${planet.tScore}_${Math.round(planet.temperature * 4)}`;
+    const texKey = `${planet.id}_${planet.tScore}_${Math.round(planet.temperature * 8)}_${Math.round(planet.atmosphere * 8)}`;
     if (ref.planetMesh && texKey !== ref.lastTextureKey) {
       ref.lastTextureKey = texKey;
       const mat = ref.planetMesh.material as THREE.MeshStandardMaterial;
@@ -2786,11 +3408,16 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       const mat = ref.atmoMesh.material as THREE.ShaderMaterial;
       if (mat.uniforms?.uColor && mat.uniforms?.uIntensity) {
         const baseCol = new THREE.Color(BIOME_META[planet.biome].atmosphereColor);
-        const lushCol = new THREE.Color('#69D2F5');
-        mat.uniforms.uColor.value.copy(baseCol).lerp(lushCol, planet.tScore / 3);
+        const targetCol =
+          planet.temperature > 0.42
+            ? new THREE.Color('#F59E0B')
+            : planet.temperature < -0.42
+              ? new THREE.Color('#93E5FF')
+              : new THREE.Color('#69D2F5');
+        mat.uniforms.uColor.value.copy(baseCol).lerp(targetCol, Math.max(0.25, planet.tScore / 3));
         mat.uniforms.uIntensity.value = clamp(
-          0.32 + (planet.atmosphere + 1) * 0.2 + planet.tScore * 0.12,
-          0.22,
+          0.26 + (planet.atmosphere + 1) * 0.25 + planet.tScore * 0.1,
+          0.18,
           0.95,
         );
       }
@@ -2823,6 +3450,23 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const colonyLevel = Math.max(1, Math.min(4, planet.colonyLevel || 1));
   const nextColonyUpgradeCost = getColonyUpgradeCost(colonyLevel);
   const nextResourceCountdown = formatCountdownMMSS(getNextResourceCountdownSec(planet));
+  const fullCycleSec = getColonyMiningIntervalSec(
+    planet.tScore,
+    colonyLevel,
+    planet.floraSlots,
+    planet.creatureSlots,
+    planet.nativeSlots ?? 0,
+  );
+  const ecoBonusSec = getEcosystemMiningBonusSec(
+    planet.floraSlots,
+    planet.creatureSlots,
+    planet.nativeSlots ?? 0,
+  );
+  const ecoBonusPct = getEcosystemMiningBonusPct(
+    planet.floraSlots,
+    planet.creatureSlots,
+    planet.nativeSlots ?? 0,
+  );
 
   // ТОЧНЫЙ ПОРЯДОК ДОКА 1–8 ПО ТЗ:
   // 1 Сканер, 2 Захват, 3 Лазер, 4 Ракеты, 5 Высадка, 6 Темп., 7 Атмосф., 8 Колония
@@ -2835,16 +3479,22 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     { id: 1, label: 'Сканер планеты и меток', short: 'Сканер', icon: Radar },
-    { id: 2, label: 'Луч захвата / Сбор', short: 'Захват', icon: Magnet },
+    { id: 2, label: 'Луч захвата (наведите точно на цель)', short: 'Захват', icon: Magnet },
     { id: 3, label: `Лазер Ур.${tech.laserLevel} (ЛКМ)`, short: 'Лазер', badge: `М${tech.laserLevel}`, icon: Crosshair },
     {
       id: 4,
-      label: `Ракеты Ур.${tech.missileLevel} [R] (КД ${MISSILE_COOLDOWN_SEC}с)`,
+      label: `Торпеды Ур.${tech.missileLevel} [R] (урон ${missileSpec.damage}, оглуш. 1с)`,
       short: 'Ракеты',
       badge: missileCooldownSec > 0 ? `${missileCooldownSec}с` : `${inventory.missilesCount}`,
       icon: Zap,
     },
-    { id: 5, label: `Высадить из трюма (${cargo.reduce((s, c) => s + c.count, 0)})`, short: 'Высадка', icon: Sprout },
+    {
+      id: 5,
+      label: `Высадить из трюма (${deployableCargo.reduce((s, c) => s + c.count, 0)})`,
+      short: 'Высадка',
+      badge: `${deployableCargo.reduce((s, c) => s + c.count, 0)}`,
+      icon: Sprout,
+    },
     {
       id: 6,
       label:
@@ -2890,6 +3540,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const activeBasesCount = planet.pois.filter((p) => !p.cleared && p.kind === 'enemy_base').length;
 
   const showTerraPanel = hudVisibility !== 'clean' && (activeTool === 6 || activeTool === 7);
+  const showDeployPanel = hudVisibility !== 'clean' && activeTool === 5;
 
   return (
     <div className="relative w-full h-full select-none">
@@ -2899,7 +3550,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         className="w-full h-full cursor-crosshair"
       />
 
-      {/* Проекционные метки сканера над 3D-объектами поверхности (Панель 3!) */}
+      {/* Проекционные метки сканера над 3D-объектами поверхности */}
       {hudVisibility !== 'clean' && scanLabels.length > 0 && (
         <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
           {scanLabels.map((lbl) => (
@@ -2922,33 +3573,44 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         >
           <div
             className={`w-10 h-10 rounded-full border-2 flex items-center justify-center transition-transform ${
-              reticle.lock
-                ? 'border-[#FF595E] scale-110 shadow-[0_0_12px_rgba(255,89,94,0.8)]'
-                : activeTool === 3 || activeTool === 4
-                  ? 'border-[#F5C242]/85'
-                  : activeTool === 6 || activeTool === 7
-                    ? 'border-[#54B878]/85'
-                    : 'border-[#48BFE3]/65'
+              reticle.pickup && activeTool === 2
+                ? 'border-[#38E8FF] scale-110 shadow-[0_0_12px_rgba(56,232,255,0.85)]'
+                : reticle.lock
+                  ? 'border-[#FF595E] scale-110 shadow-[0_0_12px_rgba(255,89,94,0.8)]'
+                  : activeTool === 3 || activeTool === 4
+                    ? 'border-[#F5C242]/85'
+                    : activeTool === 6 || activeTool === 7
+                      ? 'border-[#54B878]/85'
+                      : 'border-[#48BFE3]/65'
             }`}
           >
             <div
               className={`w-1.5 h-1.5 rounded-full ${
-                reticle.lock ? 'bg-[#FF595E]' : 'bg-[#F5C242]'
+                reticle.pickup && activeTool === 2
+                  ? 'bg-[#38E8FF]'
+                  : reticle.lock
+                    ? 'bg-[#FF595E]'
+                    : 'bg-[#F5C242]'
               }`}
             />
           </div>
-          {reticle.lock && (
+          {reticle.pickup && activeTool === 2 ? (
+            <div className="absolute left-1/2 top-11 -translate-x-1/2 whitespace-nowrap bg-[#0E2230]/95 border border-[#38E8FF]/80 rounded-lg px-2 py-0.5 text-[10px] font-display font-bold text-[#B8F6FF] shadow-lg">
+              Захват: {reticle.pickup.name} · ЛКМ
+            </div>
+          ) : reticle.lock ? (
             <div className="absolute left-1/2 top-11 -translate-x-1/2 whitespace-nowrap bg-[#101D2A]/95 border border-[#FF595E]/70 rounded-lg px-2 py-0.5 text-[10px] font-display font-bold text-[#FFE8E8] shadow-lg">
               {reticle.lock.name} · {reticle.lock.hp}/{reticle.lock.maxHp} HP
               {reticle.lock.maxShield && reticle.lock.maxShield > 0
                 ? ` · Щит ${reticle.lock.shield ?? 0}`
                 : ''}
+              {reticle.lock.stunned ? ' · ⚡ ОГЛУШЁН' : ''}
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
-      {/* Верхняя полоса БОСС-КОРАБЛЯ (Панель 2: HP + Щит!) */}
+      {/* Верхняя полоса БОСС-КОРАБЛЯ (HP + Щит + статус оглушения!) */}
       {waveHud.bossName && waveHud.bossHp > 0 && (
         <div
           data-testid="boss-hp-bar"
@@ -2957,6 +3619,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           <div className="flex items-center justify-between text-xs font-display font-extrabold mb-1">
             <span className="text-[#FF8D8E] uppercase tracking-wider truncate">
               {waveHud.bossName}
+              {waveHud.bossStunned ? ' · ⚡ ОГЛУШЁН' : ''}
             </span>
             <span className="hud-num text-[#F5C242] shrink-0 ml-2">
               {waveHud.bossHp} / {waveHud.bossMaxHp} HP
@@ -2993,7 +3656,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         </div>
       )}
 
-      {/* Минималистичная верхняя левая пилюля (только в режиме 'full', строго вертикальный стек без наезда на правую панель!) */}
+      {/* Минималистичная верхняя левая пилюля (только в режиме 'full') */}
       {hudVisibility === 'full' && (
         <div className="fixed left-4 top-3 z-20 flex flex-col items-start gap-1.5 max-w-[340px]">
           <div className="hud-panel rounded-2xl px-3 py-1.5 flex items-center gap-2.5">
@@ -3053,7 +3716,104 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         </div>
       )}
 
-      {/* Правая панель терраформинга — СКРЫТА ПО УМОЛЧАНИЮ, появляется ТОЛЬКО при выборе [6] Темп. или [7] Атмосф. (Панель 1!) */}
+      {/* Панель выбора вида для высадки [5] — выбор растения, животного или жителя из трюма */}
+      {showDeployPanel && (
+        <aside
+          data-testid="deploy-cargo-panel"
+          className="fixed right-4 top-[72px] z-20 w-[256px] hud-panel rounded-2xl p-3 space-y-2.5 border border-[#54B878]/55"
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-display font-bold text-xs uppercase tracking-wide text-[#89F0B0]">
+              Высадка биосферы [5]
+            </span>
+            <span className="hud-num font-extrabold text-xs px-1.5 py-0.5 rounded-md bg-[#12202C] text-[#54B878] border border-[#54B878]/50">
+              T{planet.tScore}
+            </span>
+          </div>
+
+          <div className="bg-[#101E2A] rounded-xl px-2.5 py-1.5 border border-[#48BFE3]/25 space-y-1 text-[10px]">
+            <div className="flex items-center justify-between text-[#CFE4F2] hud-num">
+              <span>Флора {planet.floraSlots}/3</span>
+              <span>Животн. {planet.creatureSlots}/3</span>
+              <span>Жители {planet.nativeSlots ?? 0}/2</span>
+            </div>
+            <div className="text-[#89F0B0] font-semibold">
+              Бонус добычи: −{ecoBonusSec}с/цикл (+{ecoBonusPct}%)
+            </div>
+          </div>
+
+          {deployableCargo.length === 0 ? (
+            <div className="text-[11px] text-[#9AB6CA] bg-[#12202C] rounded-xl p-2.5 text-center">
+              Трюм пуст. Соберите растения, животных или местных жителей Лучом захвата [2].
+            </div>
+          ) : (
+            <div className="max-h-[196px] overflow-y-auto space-y-1.5 pr-0.5">
+              {deployableCargo.map((item) => {
+                const isSelected = item.id === selectedCargoId;
+                const kindIcon =
+                  item.kind === 'flora' ? (
+                    <Leaf className="w-3.5 h-3.5 text-[#54B878] shrink-0" />
+                  ) : item.kind === 'native' ? (
+                    <Users className="w-3.5 h-3.5 text-[#7CF5C4] shrink-0" />
+                  ) : (
+                    <PawPrint className="w-3.5 h-3.5 text-[#F5C242] shrink-0" />
+                  );
+                const archLabel = item.speciesType
+                  ? getSpeciesArchetypeLabel(item.speciesType)
+                  : item.kind === 'flora'
+                    ? 'Растение'
+                    : 'Существо';
+                const sizeTag =
+                  item.sizeScale && item.sizeScale >= 1.35
+                    ? ` · ${item.sizeScale.toFixed(1)}×`
+                    : '';
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`deploy-cargo-item-${item.id}`}
+                    onClick={() => {
+                      setSelectedCargoId(item.id);
+                      spaceAudio.playClick();
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#1D3E36] border-[#54B878] text-white shadow-md'
+                        : 'bg-[#13222F] border-[#48BFE3]/25 text-[#B8D0E0] hover:bg-[#1B3143]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      {kindIcon}
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-display font-bold truncate">
+                          {item.name}
+                        </div>
+                        <div className="text-[9px] text-[#8DAAC0] truncate">
+                          {archLabel}
+                          {sizeTag}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="hud-num text-[11px] font-extrabold px-1.5 py-0.5 rounded bg-[#0C1720] text-[#F5C242] shrink-0">
+                      ×{item.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="text-[10px] text-[#8DAAC0] leading-tight">
+            Кликните ЛКМ по планете, чтобы высадить выбранный вид (стабилизирует климат и ускоряет добычу).
+          </div>
+        </aside>
+      )}
+
+      {/* Правая панель терраформинга — появляется при выборе [6] Темп. или [7] Атмосф. */}
       {showTerraPanel && (
         <aside
           data-testid="terraforming-panel"
@@ -3099,7 +3859,12 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             </div>
           </div>
 
-          {/* Переключатель полярности + / - (также работает по ПКМ!) */}
+          <div className="bg-[#101E2A] rounded-lg px-2 py-1.5 text-[10px] text-[#9EC7B2] border border-[#54B878]/30 flex items-center justify-between hud-num">
+            <span>Фл.{planet.floraSlots}/3 · Фауна {planet.creatureSlots}/3</span>
+            <span className="text-[#89F0B0] font-bold">−{ecoBonusSec}с</span>
+          </div>
+
+          {/* Переключатель стихии луча + / - (также работает по короткому клику ПКМ!) */}
           <div className="flex gap-1">
             {activeTool === 6 ? (
               <>
@@ -3110,16 +3875,16 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     tempDir > 0 ? 'bg-[#E87A30] text-white' : 'bg-[#152634] text-[#9AB6CA]'
                   }`}
                 >
-                  Нагрев +
+                  Огонь +
                 </button>
                 <button
                   type="button"
                   onClick={() => setTempDir(-1)}
                   className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
-                    tempDir < 0 ? 'bg-[#48BFE3] text-[#0B1722]' : 'bg-[#152634] text-[#9AB6CA]'
+                    tempDir < 0 ? 'bg-[#38BDF8] text-[#0B1722]' : 'bg-[#152634] text-[#9AB6CA]'
                   }`}
                 >
-                  Охлажд. −
+                  Лёд −
                 </button>
               </>
             ) : (
@@ -3128,10 +3893,10 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                   type="button"
                   onClick={() => setAtmoDir(1)}
                   className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
-                    atmoDir > 0 ? 'bg-[#54B878] text-[#0B1722]' : 'bg-[#152634] text-[#9AB6CA]'
+                    atmoDir > 0 ? 'bg-[#2DD4BF] text-[#0B1722]' : 'bg-[#152634] text-[#9AB6CA]'
                   }`}
                 >
-                  Уплотн. +
+                  Ветер +
                 </button>
                 <button
                   type="button"
@@ -3140,7 +3905,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     atmoDir < 0 ? 'bg-[#A78BFA] text-[#0B1722]' : 'bg-[#152634] text-[#9AB6CA]'
                   }`}
                 >
-                  Разреж. −
+                  Вакуум −
                 </button>
               </>
             )}
@@ -3200,7 +3965,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       {/* Компактный блок действий справа внизу (Колония + Связь с расой + Высадка в Этап 2) */}
       {hudVisibility !== 'clean' && (
         <div className="fixed right-4 bottom-[106px] z-20 w-[236px] flex flex-col gap-2">
-          {/* Карточка своей колонии: Уровень 1..4, таймер добычи MM:SS, сбор, улучшение и бесплатная дозаправка */}
+          {/* Карточка своей колонии: Уровень 1..4, цикл 3–6 мин, бонус биосферы, сбор и дозаправка */}
           {planet.owner === 'player' && planet.colonyCount > 0 && hudVisibility === 'full' && (
             <div className="hud-panel rounded-2xl p-2.5 space-y-1.5 border border-[#54B878]/50">
               <div className="flex items-center justify-between text-xs">
@@ -3223,6 +3988,18 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                 <span className="hud-num flex items-center gap-1 text-[#CFE4F2]">
                   <Clock className="w-3 h-3 text-[#48BFE3]" />
                   {harvestableWhole >= planet.storageCap ? 'Склад полон' : `+1 через ${nextResourceCountdown}`}
+                </span>
+              </div>
+
+              <div
+                data-testid="colony-biosphere-bonus"
+                className="flex items-center justify-between text-[10px] px-2 py-1 rounded-lg bg-[#101F2B] border border-[#54B878]/30 hud-num"
+              >
+                <span className="text-[#9EC7B2]">
+                  Цикл {formatCountdownMMSS(fullCycleSec)}
+                </span>
+                <span className="text-[#89F0B0] font-bold">
+                  Фл.{planet.floraSlots} · Зв.{planet.creatureSlots} · −{ecoBonusSec}с
                 </span>
               </div>
 

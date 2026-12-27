@@ -419,6 +419,7 @@ export function createDefaultTestSave(): SpaceSaveState {
         biome: 'lush',
         color: '#E87A30',
         count: 3,
+        speciesType: 'bird',
       },
     ],
     relics: ['Эмблема Первого Взлёта'],
