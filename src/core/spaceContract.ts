@@ -68,6 +68,7 @@ export interface Stage2ToSpacePayload {
   dnaPoints: number;
   /** Абсолютный актуальный баланс ДНК из Игры 2 (приоритетнее dnaPoints) */
   absoluteDna?: number;
+  stage2DnaReserve?: number;
   pearls?: number;
   eraIndex: number;
   squad: Stage2SquadTransfer[];
@@ -142,11 +143,14 @@ export interface AdventureToSpaceResult {
   /** Абсолютный остаток ДНК после визита на родную планету (строго перезаписывает stage2DnaReserve) */
   absoluteDna?: number;
   dnaPoints?: number;
+  stage2DnaReserve?: number;
   creditsLoot: number;
   relics: string[];
   capturedCreatures: string[];
   planetConquered: boolean;
   squadSurvivors: Stage2SquadTransfer[];
+  /** Альтернативное поле отряда при home_resupply */
+  squad?: Stage2SquadTransfer[];
   /** Обновлённые данные капитана при возврате с родной базы (status === 'home_resupply') */
   hero?: AdventureHeroUpdate;
 }
@@ -1443,36 +1447,52 @@ export function applyStage2PayloadToSave(
   const startingMoney = existingSave
     ? Math.max(0, existingSave.money ?? existingSave.credits ?? INITIAL_SPACE_MONEY)
     : INITIAL_SPACE_MONEY;
-  const incomingDna = payload.absoluteDna ?? payload.dnaPoints;
+  const rawDna = payload.absoluteDna ?? payload.dnaPoints ?? payload.stage2DnaReserve;
   const prevDnaReserve = existingSave?.stage2DnaReserve ?? existingSave?.dnaPoints ?? 0;
   const importedDnaReserve =
-    typeof incomingDna === 'number' && Number.isFinite(incomingDna) && incomingDna >= 0
-      ? Math.max(0, Math.round(incomingDna))
+    typeof rawDna === 'number' && Number.isFinite(rawDna) && rawDna >= 0
+      ? Math.round(rawDna)
       : Math.max(0, Math.round(prevDnaReserve));
   console.log('[DNA-SYNC Stage3] recv #dna=', {
-    incoming: incomingDna ?? null,
+    incoming: rawDna ?? null,
     prev: existingSave?.stage2DnaReserve ?? null,
     next: importedDnaReserve,
   });
 
+  const mergedAppearance: CreatureAppearance = {
+    primaryColor: payload.appearance?.primaryColor || existingSave?.appearance?.primaryColor || '#E87A30',
+    secondaryColor: payload.appearance?.secondaryColor || existingSave?.appearance?.secondaryColor || '#F5C242',
+    patternColor: payload.appearance?.patternColor || existingSave?.appearance?.patternColor || '#48BFE3',
+    pattern: payload.appearance?.pattern || existingSave?.appearance?.pattern || 'stripes',
+  };
+  const mergedStats: CoreStats = {
+    physique: payload.stats?.physique ?? existingSave?.stats?.physique ?? 20,
+    agility: payload.stats?.agility ?? existingSave?.stats?.agility ?? 20,
+    stamina: payload.stats?.stamina ?? existingSave?.stats?.stamina ?? 20,
+    health: payload.stats?.health ?? existingSave?.stats?.health ?? 20,
+    intellect: payload.stats?.intellect ?? existingSave?.stats?.intellect ?? 20,
+    leadership: payload.stats?.leadership ?? existingSave?.stats?.leadership ?? 20,
+  };
+
   const rawShipConfig =
-    existingSave?.shipConfig ?? createShipConfigFromAppearance(payload.appearance);
+    existingSave?.shipConfig ?? createShipConfigFromAppearance(mergedAppearance);
   const syncedShipConfig: ShipConfig = normalizeShipConfig(
     {
       ...rawShipConfig,
-      primaryColor: payload.appearance.primaryColor || rawShipConfig.primaryColor,
-      secondaryColor: payload.appearance.secondaryColor || rawShipConfig.secondaryColor,
-      accentColor: payload.appearance.patternColor || rawShipConfig.accentColor,
+      primaryColor: mergedAppearance.primaryColor || rawShipConfig.primaryColor,
+      secondaryColor: mergedAppearance.secondaryColor || rawShipConfig.secondaryColor,
+      accentColor: mergedAppearance.patternColor || rawShipConfig.accentColor,
     },
-    payload.appearance,
+    mergedAppearance,
   );
-  const computed = computeShipStats(syncedShipConfig, payload.stats);
+  const computed = computeShipStats(syncedShipConfig, mergedStats);
 
   const galaxy = existingSave?.galaxy?.length ? existingSave.galaxy : baseGalaxy;
   const homeSystem = galaxy[0];
   const homePlanet = homeSystem.planets[0];
 
-  const normalizedSquad: Stage2SquadTransfer[] = (payload.squad || []).map((member, idx, arr) => {
+  const sourceSquad = Array.isArray(payload.squad) ? payload.squad : existingSave?.squad ?? [];
+  const normalizedSquad: Stage2SquadTransfer[] = sourceSquad.map((member, idx, arr) => {
     const hasCommander = arr.some((m) => m.isCommander);
     return {
       ...member,
@@ -1485,12 +1505,12 @@ export function applyStage2PayloadToSave(
 
   return {
     version: 4,
-    species: payload.species || 'Звёздный Пионер',
-    diet: payload.diet || 'omnivore',
-    appearance: payload.appearance,
-    heroLevel: payload.heroLevel || 15,
+    species: payload.species || existingSave?.species || 'Звёздный Пионер',
+    diet: payload.diet || existingSave?.diet || 'omnivore',
+    appearance: mergedAppearance,
+    heroLevel: payload.heroLevel || existingSave?.heroLevel || 15,
     heroXp: existingSave?.heroXp ?? 0,
-    stats: payload.stats,
+    stats: mergedStats,
     shipLevel: existingSave?.shipLevel ?? 1,
     shipXp: existingSave?.shipXp ?? 0,
     shipBuildBonusPoints: existingSave?.shipBuildBonusPoints ?? 0,
@@ -1596,16 +1616,20 @@ export function applyAdventureResultToSave(
         ? result.hero.heroPartsSnapshot
         : save.heroPartsSnapshot;
 
-    const incomingDna = result.absoluteDna ?? result.dnaPoints ?? result.hero?.dnaPoints;
+    const rawDna =
+      result.absoluteDna ??
+      result.dnaPoints ??
+      result.stage2DnaReserve ??
+      result.hero?.dnaPoints;
     const prevDnaReserve = Math.max(0, Math.round(save.stage2DnaReserve ?? 0));
     const nextDnaReserve =
-      typeof incomingDna === 'number' && Number.isFinite(incomingDna) && incomingDna >= 0
-        ? Math.max(0, Math.round(incomingDna))
+      typeof rawDna === 'number' && Number.isFinite(rawDna) && rawDna >= 0
+        ? Math.round(rawDna)
         : prevDnaReserve;
     console.log('[DNA-SYNC Stage3] recv #result=home_resupply', {
       resupplyId: resupplyKey,
       missionInstanceId: result.missionInstanceId ?? null,
-      incoming: incomingDna ?? null,
+      incoming: rawDna ?? null,
       prev: prevDnaReserve,
       next: nextDnaReserve,
     });
@@ -1615,10 +1639,14 @@ export function applyAdventureResultToSave(
     const shipCrewCapacity = getShipCrewCapacity(
       save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
     );
-    const rawSquad =
-      Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
-        ? result.squadSurvivors.slice(0, shipCrewCapacity)
-        : save.squad.slice(0, shipCrewCapacity);
+    const incomingSquad = Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
+      ? result.squadSurvivors
+      : Array.isArray(result.squad) && result.squad.length > 0
+        ? result.squad
+        : null;
+    const rawSquad = incomingSquad
+      ? incomingSquad.slice(0, shipCrewCapacity)
+      : save.squad.slice(0, shipCrewCapacity);
     const hasCommander = rawSquad.some((m) => m.isCommander);
     const nextSquad: Stage2SquadTransfer[] = rawSquad.map((member, idx) => ({
       ...member,

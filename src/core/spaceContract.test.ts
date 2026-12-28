@@ -67,12 +67,14 @@ import {
 import {
   STAGE2_HOME_URL,
   STAGE4_QUESTS_URL,
+  bootstrapSpaceState,
   buildAdventureMission,
   buildHomeVisitMission,
   buildStage2MissionUrl,
   createDefaultTestSave,
   migrateSpaceSave,
   parseIncomingHash,
+  resetBootstrapCacheForTests,
 } from './missionBridge';
 import {
   createInitialFlightState,
@@ -1132,4 +1134,93 @@ test('Crew Bay progression (3->4->5->6), Stage 2 mission bridge shipCrewCapacity
   assert.equal(afterDefeat.nextSave.shipBuildBonusPoints, beforeDefeat.shipBuildBonusPoints);
   assert.equal(JSON.stringify(afterDefeat.nextSave.galaxy), galaxyBefore);
   assert.equal(afterDefeat.nextSave.galaxy[2].planets[0].conquered, targetPlanet.conquered);
+});
+
+test('bootstrapSpaceState() parses #dna=/#result= from hash & search synchronously, skips title screen, caches once, and surfaces parse errors', () => {
+  resetBootstrapCacheForTests();
+  const existing = createDefaultTestSave();
+  existing.stage2DnaReserve = 8; // Симулируем баг со старыми 8 ДНК в localStorage
+  existing.dnaPoints = 8;
+  existing.tech.crewBayLevel = 2; // 4 слота десанта
+  existing.shipConfig.crewBayLevel = 2;
+  existing.processedMissionIds = ['old_home_mission_1'];
+
+  // 1. #dna= в hash: пропускает стартовый экран, безусловно перезаписывает 8 -> 1420 (не +=), тост с ДНК и десантом
+  const dnaEncoded = encodeBase64UrlUtf8({
+    source: 'evo_shore_stage2',
+    version: 2,
+    species: existing.species,
+    diet: existing.diet,
+    appearance: existing.appearance,
+    heroLevel: 21,
+    stats: existing.stats,
+    stage2DnaReserve: 1420,
+    eraIndex: 6,
+    squad: existing.squad,
+  });
+  const bootDna = bootstrapSpaceState({
+    hash: `#dna=${dnaEncoded}`,
+    search: '',
+    existingSave: existing,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootDna.initialScreen, 'playing');
+  assert.equal(bootDna.initialMode, 'planet_flight');
+  assert.equal(bootDna.save.stage2DnaReserve, 1420);
+  assert.equal(bootDna.initialToast?.tone, 'info');
+  assert.equal(
+    bootDna.initialToast?.message,
+    'Синхронизация с родной планетой: ДНК = 1420, Десант = 3/4',
+  );
+  assert.equal(bootDna.initialToast?.durationMs, 4000);
+
+  // 2. ?result= в search со status: 'home_resupply', пустым planetId и уже встречавшимся missionInstanceId
+  const resupplyEncoded = encodeBase64UrlUtf8({
+    missionInstanceId: 'old_home_mission_1',
+    planetId: '',
+    status: 'home_resupply',
+    xpGained: 0,
+    dnaLoot: 5000,
+    absoluteDna: 675,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: [
+      ...existing.squad,
+      { id: 'sq-4', name: 'Гвардеец #4', role: 'guardian', level: 12, maxHp: 900 },
+    ],
+  });
+  const bootResupply = bootstrapSpaceState({
+    hash: '',
+    search: `?from=https%3A%2F%2Fspore-man.vercel.app&result=${resupplyEncoded}`,
+    existingSave: existing,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootResupply.initialScreen, 'playing');
+  assert.equal(bootResupply.initialMode, 'planet_flight');
+  assert.equal(bootResupply.save.stage2DnaReserve, 675);
+  assert.equal(bootResupply.save.squad.length, 4);
+  assert.equal(bootResupply.save.currentPlanetId, existing.galaxy[0].planets[0].id);
+  assert.equal(
+    bootResupply.initialToast?.message,
+    'Синхронизация с родной планетой: ДНК = 675, Десант = 4/4',
+  );
+
+  // 3. Битый #result= возвращает красный error-тост вместо тихого сбоя
+  const bootErr = bootstrapSpaceState({
+    hash: '#result=!!!not-valid-base64!!!',
+    search: '',
+    existingSave: existing,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootErr.source, 'error');
+  assert.equal(bootErr.initialToast?.tone, 'error');
+  assert.ok((bootErr.initialToast?.message || '').includes('Ошибка'));
+
+  // 4. Кэширование дефолтного вызова (защита от двойного запуска в StrictMode)
+  const cachedA = bootstrapSpaceState();
+  const cachedB = bootstrapSpaceState();
+  assert.strictEqual(cachedA, cachedB);
+  resetBootstrapCacheForTests();
 });

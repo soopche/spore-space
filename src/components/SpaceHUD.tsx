@@ -479,7 +479,10 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
 
       {/* Уведомление-тост (над нижним доком, чтобы никогда не перекрывать полоску HP Босса сверху) */}
       {toast && (
-        <div className="pointer-events-none fixed bottom-[114px] left-1/2 -translate-x-1/2 z-40 px-4">
+        <div
+          data-testid="sync-toast"
+          className="pointer-events-none fixed bottom-[114px] left-1/2 -translate-x-1/2 z-40 px-4"
+        >
           <div className="hud-panel-solid rounded-full px-4 py-1.5 text-xs font-medium text-[#EAF4FA] text-center shadow-lg max-w-[90vw]">
             {toast}
           </div>

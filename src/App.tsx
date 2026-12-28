@@ -9,14 +9,12 @@ import {
   SpaceGameMode,
   SpaceSaveState,
   applyAdventureResultToSave,
-  applyStage2PayloadToSave,
   computePlanetTScore,
   computeShipStats,
   findPlanetInGalaxy,
   getShipBuildBudget,
   grantShipProgress,
 } from './core/spaceContract';
-import { generateGalaxy } from './core/galaxyGenerator';
 import {
   ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
@@ -52,15 +50,14 @@ import {
 import type { EnemyShipClass } from './core/planetCombat';
 import {
   STAGE2_HOME_URL,
+  bootstrapSpaceState,
   buildAdventureMission,
   buildHomeVisitMission,
   buildStage2MissionUrl,
   clearSpaceSave,
-  clearUrlHash,
   createDefaultTestSave,
   createMockVictoryResult,
   loadSpaceSave,
-  parseIncomingHash,
   saveSpaceSave,
 } from './core/missionBridge';
 import { TitleOrbitScene } from './components/TitleOrbitScene';
@@ -74,18 +71,28 @@ import { EquipmentShopPanel } from './components/EquipmentShopPanel';
 import { spaceAudio } from './core/audioEngine';
 
 type ScreenState = 'title' | 'playing';
+type ToastState = { message: string; tone: 'info' | 'error' } | null;
+
+// Синхронный однократный разбор URL (#dna= / #result= / ?dna= / ?result=) ДО первого рендера React (StrictMode-safe)
+const INITIAL_BOOT = bootstrapSpaceState();
 
 export default function App() {
-  const [save, setSave] = useState<SpaceSaveState | null>(null);
-  const [hasExistingSave, setHasExistingSave] = useState(false);
-  const [screen, setScreen] = useState<ScreenState>('title');
-  const [mode, setMode] = useState<SpaceGameMode>('planet_flight');
+  const [save, setSave] = useState<SpaceSaveState | null>(() => INITIAL_BOOT.save);
+  const [hasExistingSave, setHasExistingSave] = useState<boolean>(
+    () => INITIAL_BOOT.hasExistingSave,
+  );
+  const [screen, setScreen] = useState<ScreenState>(() => INITIAL_BOOT.initialScreen);
+  const [mode, setMode] = useState<SpaceGameMode>(() => INITIAL_BOOT.initialMode);
   const [paused, setPaused] = useState(false);
   const [hudVisibility, setHudVisibility] = useState<HudVisibilityMode>('full');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
   );
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState>(() =>
+    INITIAL_BOOT.initialToast
+      ? { message: INITIAL_BOOT.initialToast.message, tone: INITIAL_BOOT.initialToast.tone }
+      : null,
+  );
   const [showDnaModal, setShowDnaModal] = useState(false);
   const [showShopModal, setShowShopModal] = useState(false);
   const [diplomacyFactionId, setDiplomacyFactionId] = useState<SpaceFactionId | null | undefined>(
@@ -94,16 +101,40 @@ export default function App() {
   const [missionResultModal, setMissionResultModal] = useState<{
     result: AdventureToSpaceResult;
     planetName: string;
-  } | null>(null);
+  } | null>(() => INITIAL_BOOT.initialMissionResultModal);
   const [devBossWaveTrigger, setDevBossWaveTrigger] = useState(0);
 
   const toastTimerRef = useRef<number>(0);
   const autoFullscreenTriedRef = useRef<boolean>(false);
+  const bootFxAppliedRef = useRef<boolean>(false);
 
-  const notify = useCallback((msg: string, durationMs = 4500) => {
-    setToast(msg);
-    window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
+  const notify = useCallback(
+    (msg: string, durationMs = 4500, tone: 'info' | 'error' = 'info') => {
+      setToast({ message: msg, tone });
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
+    },
+    [],
+  );
+
+  // Однократный запуск таймера начального уведомления и звука прилёта (без повторного чтения URL!)
+  useEffect(() => {
+    if (bootFxAppliedRef.current) return;
+    bootFxAppliedRef.current = true;
+    if (INITIAL_BOOT.initialToast) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(
+        () => setToast(null),
+        INITIAL_BOOT.initialToast.durationMs,
+      );
+    }
+    if (INITIAL_BOOT.initialSound === 'build') {
+      spaceAudio.playBuildStage();
+    } else if (INITIAL_BOOT.initialSound === 'victory') {
+      spaceAudio.playVictory();
+    } else if (INITIAL_BOOT.initialSound === 'click') {
+      spaceAudio.playClick();
+    }
   }, []);
 
   const cycleHudVisibility = useCallback(() => {
@@ -147,97 +178,6 @@ export default function App() {
       window.removeEventListener('keydown', onFirstInteraction);
     };
   }, [screen]);
-
-  // Первичная инициализация: #dna= / #result= / localStorage (миграция) / ?autostart=1
-  useEffect(() => {
-    const existing = loadSpaceSave();
-    setHasExistingSave(Boolean(existing));
-    const incoming = parseIncomingHash(window.location.hash);
-
-    if (incoming.type === 'dna') {
-      const galaxy = existing?.galaxy?.length
-        ? existing.galaxy
-        : generateGalaxy(incoming.payload.species);
-      const imported = applyStage2PayloadToSave(incoming.payload, galaxy, existing);
-      saveSpaceSave(imported);
-      clearUrlHash();
-      setSave(imported);
-      setHasExistingSave(true);
-      setMode('planet_flight');
-      setScreen('playing');
-      notify(
-        `Добро пожаловать в Космическую Эру, «${imported.species}»! Запас ДНК (${imported.stage2DnaReserve}) сохранён (${DNA_PER_MONEY} ДНК = 1 Деньги).`,
-      );
-      return;
-    }
-
-    if (incoming.type === 'result') {
-      const baseSave = existing ?? createDefaultTestSave();
-      const { nextSave, applied, planetName } = applyAdventureResultToSave(
-        baseSave,
-        incoming.result,
-      );
-      saveSpaceSave(nextSave);
-      clearUrlHash();
-      setSave(nextSave);
-      setHasExistingSave(true);
-      setMode('planet_flight');
-      setScreen('playing');
-      if (applied) {
-        if (incoming.result.status === 'home_resupply') {
-          spaceAudio.playBuildStage();
-          notify('Экипаж и снаряжение обновлены на родной планете!', 6500);
-        } else if (incoming.result.status === 'defeat') {
-          spaceAudio.playClick();
-          setMissionResultModal({
-            result: {
-              ...incoming.result,
-              creditsLoot: 0,
-              dnaLoot: 0,
-              relics: [],
-              capturedCreatures: [],
-              planetConquered: false,
-            },
-            planetName,
-          });
-        } else {
-          spaceAudio.playVictory();
-          setMissionResultModal({ result: incoming.result, planetName });
-        }
-      } else if (incoming.result.status === 'home_resupply') {
-        notify('Обновление экипажа на родной планете уже применено.');
-      } else {
-        notify(`Награда за миссию на ${planetName} уже была начислена.`);
-      }
-      return;
-    }
-
-    if (incoming.type === 'error') {
-      notify(incoming.message);
-      clearUrlHash();
-    }
-
-    let previewSave = existing ?? createDefaultTestSave();
-    const elapsedSec = Math.min(
-      600,
-      Math.max(0, (Date.now() - (previewSave.lastProductionTickAt || Date.now())) / 1000),
-    );
-    if (elapsedSec > 5) {
-      previewSave = {
-        ...previewSave,
-        galaxy: advanceGalaxyProduction(previewSave.galaxy, elapsedSec),
-        lastProductionTickAt: Date.now(),
-      };
-    }
-    setSave(previewSave);
-
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      saveSpaceSave(previewSave);
-      setMode(previewSave.lastMode || 'planet_flight');
-      setScreen('playing');
-    }
-  }, [notify]);
 
   // Автосохранение прогресса в localStorage
   useEffect(() => {
@@ -1540,7 +1480,7 @@ export default function App() {
             paused={paused}
             hudVisibility={hudVisibility}
             isFullscreen={isFullscreen}
-            toast={toast}
+            toast={toast && toast.tone === 'info' ? toast.message : null}
             missionResult={missionResultModal}
             onChangeMode={setMode}
             onTogglePause={() => setPaused((p) => !p)}
@@ -1642,6 +1582,27 @@ export default function App() {
             </div>
           )}
         </>
+      )}
+
+      {/* Красный тост ошибки синхронизации — виден на ЛЮБОМ экране (и на стартовом, и на орбите) */}
+      {toast && toast.tone === 'error' && (
+        <div
+          data-testid="sync-error-toast"
+          role="alert"
+          className="fixed top-5 left-1/2 -translate-x-1/2 z-[90] px-4 pointer-events-auto"
+        >
+          <div className="flex items-center gap-3 rounded-xl bg-[#3B1219]/95 border-2 border-[#EF4444] px-4 py-2.5 text-xs font-semibold text-[#FEE2E2] shadow-2xl max-w-[92vw]">
+            <span>{toast.message}</span>
+            <button
+              type="button"
+              aria-label="Закрыть ошибку"
+              onClick={() => setToast(null)}
+              className="p-0.5 rounded hover:bg-[#7F1D1D]/70 text-[#FCA5A5] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
     </main>
   );

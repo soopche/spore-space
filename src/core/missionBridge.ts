@@ -2,10 +2,13 @@ import {
   AdventureToSpaceResult,
   PlanetData,
   PlanetSizeClass,
+  SpaceGameMode,
   SpaceSaveState,
   SpaceToAdventureMission,
   Stage2ToSpacePayload,
   StarSystemData,
+  applyAdventureResultToSave,
+  applyStage2PayloadToSave,
   computeShipStats,
   createShipConfigFromAppearance,
   decodeBase64UrlUtf8,
@@ -16,6 +19,7 @@ import { generateGalaxy } from './galaxyGenerator';
 import {
   DEFAULT_TEST_DNA_RESERVE,
   INITIAL_SPACE_MONEY,
+  advanceGalaxyProduction,
   createStarterInventory,
   createStarterResources,
   createStarterTech,
@@ -57,33 +61,79 @@ export type IncomingHashEvent =
   | { type: 'none' }
   | { type: 'error'; message: string };
 
-export function parseIncomingHash(rawHash: string): IncomingHashEvent {
-  if (!rawHash || rawHash.length < 4) return { type: 'none' };
-  const hash = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+function extractParamFromSegment(raw: string, key: 'dna' | 'result'): string | null {
+  if (!raw) return null;
+  const trimmed = raw.startsWith('#') || raw.startsWith('?') ? raw.slice(1) : raw;
+  if (!trimmed) return null;
+  const parts = trimmed.split('&');
+  const prefix = `${key}=`;
+  for (const part of parts) {
+    if (part.startsWith(prefix)) {
+      const value = part.slice(prefix.length);
+      if (!value) return '';
+      if (value.includes('%')) {
+        try {
+          return decodeURIComponent(value);
+        } catch {
+          return value;
+        }
+      }
+      return value;
+    }
+  }
+  return null;
+}
 
-  if (hash.startsWith('dna=')) {
-    const encoded = hash.slice(4);
+export function parseIncomingHash(rawHash: string, rawSearch = ''): IncomingHashEvent {
+  const dnaEncoded =
+    extractParamFromSegment(rawHash, 'dna') ?? extractParamFromSegment(rawSearch, 'dna');
+  if (dnaEncoded !== null) {
+    if (!dnaEncoded.trim()) {
+      return { type: 'error', message: 'Ошибка синхронизации: пустой параметр #dna= из Игры 2.' };
+    }
     try {
-      const payload = decodeBase64UrlUtf8<Stage2ToSpacePayload>(encoded);
-      if (!payload || typeof payload !== 'object' || !payload.species) {
-        return { type: 'error', message: 'Некорректный пакет ДНК из Этапа 2.' };
+      const payload = decodeBase64UrlUtf8<Stage2ToSpacePayload>(dnaEncoded);
+      if (!payload || typeof payload !== 'object') {
+        return { type: 'error', message: 'Ошибка синхронизации: некорректный объект #dna= из Игры 2.' };
       }
       return { type: 'dna', payload };
-    } catch {
-      return { type: 'error', message: 'Не удалось расшифровать #dna= из Этапа 2.' };
+    } catch (err) {
+      const details = err instanceof Error ? err.message : String(err);
+      return {
+        type: 'error',
+        message: `Ошибка декодирования #dna= из Игры 2 (${details}).`,
+      };
     }
   }
 
-  if (hash.startsWith('result=')) {
-    const encoded = hash.slice(7);
+  const resultEncoded =
+    extractParamFromSegment(rawHash, 'result') ?? extractParamFromSegment(rawSearch, 'result');
+  if (resultEncoded !== null) {
+    if (!resultEncoded.trim()) {
+      return { type: 'error', message: 'Ошибка синхронизации: пустой параметр #result=.' };
+    }
     try {
-      const result = decodeBase64UrlUtf8<AdventureToSpaceResult>(encoded);
-      if (!result || typeof result !== 'object' || (!result.missionInstanceId && !result.resupplyId)) {
-        return { type: 'error', message: 'Некорректная квитанция возврата #result=.' };
+      const result = decodeBase64UrlUtf8<AdventureToSpaceResult>(resultEncoded);
+      if (!result || typeof result !== 'object') {
+        return { type: 'error', message: 'Ошибка синхронизации: некорректный объект #result=.' };
+      }
+      // ЯВНО разрешаем status === 'home_resupply' даже при пустом planetId / missionInstanceId / resupplyId
+      if (result.status === 'home_resupply') {
+        return { type: 'result', result };
+      }
+      if (!result.missionInstanceId && !result.resupplyId && !result.status) {
+        return {
+          type: 'error',
+          message: 'Ошибка синхронизации: в #result= отсутствует статус и идентификатор миссии.',
+        };
       }
       return { type: 'result', result };
-    } catch {
-      return { type: 'error', message: 'Не удалось расшифровать #result= из Этапа 2.' };
+    } catch (err) {
+      const details = err instanceof Error ? err.message : String(err);
+      return {
+        type: 'error',
+        message: `Ошибка декодирования #result= (${details}).`,
+      };
     }
   }
 
@@ -93,14 +143,217 @@ export function parseIncomingHash(rawHash: string): IncomingHashEvent {
 export function clearUrlHash(): void {
   if (typeof window === 'undefined') return;
   try {
-    window.history.replaceState(
-      null,
-      '',
-      `${window.location.pathname}${window.location.search}`,
-    );
+    window.history.replaceState(null, '', window.location.pathname);
   } catch {
     // Игнорируем ограничения sandbox iframe
   }
+}
+
+export interface SpaceBootstrapToast {
+  message: string;
+  tone: 'info' | 'error';
+  durationMs: number;
+}
+
+export interface SpaceBootstrapResult {
+  save: SpaceSaveState;
+  hasExistingSave: boolean;
+  initialScreen: 'title' | 'playing';
+  initialMode: SpaceGameMode;
+  initialToast: SpaceBootstrapToast | null;
+  initialMissionResultModal: { result: AdventureToSpaceResult; planetName: string } | null;
+  initialSound: 'none' | 'build' | 'victory' | 'click';
+  source: 'dna' | 'home_resupply' | 'quest_result' | 'autostart' | 'error' | 'default';
+}
+
+export interface SpaceBootstrapOverrides {
+  hash?: string;
+  search?: string;
+  existingSave?: SpaceSaveState | null;
+  skipBrowserSideEffects?: boolean;
+}
+
+let cachedBootResult: SpaceBootstrapResult | null = null;
+
+export function resetBootstrapCacheForTests(): void {
+  cachedBootResult = null;
+}
+
+/**
+ * Единый синхронный разбор URL (#dna= / #result= / ?dna= / ?result= / ?autostart=1)
+ * и загрузка `evo_space_save_v1` ДО рендера React (кешируется в модуле, защита от StrictMode).
+ */
+export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceBootstrapResult {
+  const isDefaultRuntimeCall = !overrides;
+  if (isDefaultRuntimeCall && cachedBootResult) {
+    return cachedBootResult;
+  }
+
+  const rawHash = overrides?.hash ?? (typeof window !== 'undefined' ? window.location.hash : '');
+  const rawSearch =
+    overrides?.search ?? (typeof window !== 'undefined' ? window.location.search : '');
+  const existing =
+    overrides?.existingSave !== undefined ? overrides.existingSave : loadSpaceSave();
+  const skipBrowser = Boolean(overrides?.skipBrowserSideEffects);
+  const incoming = parseIncomingHash(rawHash, rawSearch);
+
+  let boot: SpaceBootstrapResult;
+
+  if (incoming.type === 'dna') {
+    const galaxy = existing?.galaxy?.length
+      ? existing.galaxy
+      : generateGalaxy(incoming.payload.species || 'Звёздный Пионер');
+    const imported = applyStage2PayloadToSave(incoming.payload, galaxy, existing);
+    if (!skipBrowser) {
+      saveSpaceSave(imported);
+      clearUrlHash();
+    }
+    const crewCap = getShipCrewCapacity(imported.tech.crewBayLevel);
+    boot = {
+      save: imported,
+      hasExistingSave: true,
+      initialScreen: 'playing',
+      initialMode: 'planet_flight',
+      initialToast: {
+        message: `Синхронизация с родной планетой: ДНК = ${imported.stage2DnaReserve}, Десант = ${imported.squad.length}/${crewCap}`,
+        tone: 'info',
+        durationMs: 4000,
+      },
+      initialMissionResultModal: null,
+      initialSound: 'build',
+      source: 'dna',
+    };
+  } else if (incoming.type === 'result') {
+    const baseSave = existing ?? createDefaultTestSave();
+    const { nextSave, applied, planetName } = applyAdventureResultToSave(baseSave, incoming.result);
+    if (!skipBrowser) {
+      saveSpaceSave(nextSave);
+      clearUrlHash();
+    }
+    const crewCap = getShipCrewCapacity(nextSave.tech.crewBayLevel);
+    if (incoming.result.status === 'home_resupply') {
+      boot = {
+        save: nextSave,
+        hasExistingSave: true,
+        initialScreen: 'playing',
+        initialMode: 'planet_flight',
+        initialToast: {
+          message: `Синхронизация с родной планетой: ДНК = ${nextSave.stage2DnaReserve}, Десант = ${nextSave.squad.length}/${crewCap}`,
+          tone: 'info',
+          durationMs: 4000,
+        },
+        initialMissionResultModal: null,
+        initialSound: applied ? 'build' : 'none',
+        source: 'home_resupply',
+      };
+    } else if (applied) {
+      const isDefeat = incoming.result.status === 'defeat';
+      boot = {
+        save: nextSave,
+        hasExistingSave: true,
+        initialScreen: 'playing',
+        initialMode: 'planet_flight',
+        initialToast: null,
+        initialMissionResultModal: {
+          result: isDefeat
+            ? {
+                ...incoming.result,
+                creditsLoot: 0,
+                dnaLoot: 0,
+                relics: [],
+                capturedCreatures: [],
+                planetConquered: false,
+              }
+            : incoming.result,
+          planetName,
+        },
+        initialSound: isDefeat ? 'click' : 'victory',
+        source: 'quest_result',
+      };
+    } else {
+      boot = {
+        save: nextSave,
+        hasExistingSave: true,
+        initialScreen: 'playing',
+        initialMode: 'planet_flight',
+        initialToast: {
+          message: `Награда за миссию на ${planetName} уже была начислена.`,
+          tone: 'info',
+          durationMs: 4000,
+        },
+        initialMissionResultModal: null,
+        initialSound: 'none',
+        source: 'quest_result',
+      };
+    }
+  } else {
+    let previewSave = existing ?? createDefaultTestSave();
+    const elapsedSec = Math.min(
+      600,
+      Math.max(0, (Date.now() - (previewSave.lastProductionTickAt || Date.now())) / 1000),
+    );
+    if (elapsedSec > 5) {
+      previewSave = {
+        ...previewSave,
+        galaxy: advanceGalaxyProduction(previewSave.galaxy, elapsedSec),
+        lastProductionTickAt: Date.now(),
+      };
+    }
+
+    const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch);
+    const autostart = params.get('autostart') === '1';
+
+    if (incoming.type === 'error') {
+      console.error('[DNA-SYNC Stage3] URL parse error:', incoming.message);
+      if (!skipBrowser) {
+        clearUrlHash();
+      }
+      boot = {
+        save: previewSave,
+        hasExistingSave: Boolean(existing),
+        initialScreen: autostart ? 'playing' : 'title',
+        initialMode: previewSave.lastMode || 'planet_flight',
+        initialToast: {
+          message: incoming.message,
+          tone: 'error',
+          durationMs: 8000,
+        },
+        initialMissionResultModal: null,
+        initialSound: 'none',
+        source: 'error',
+      };
+    } else if (autostart) {
+      if (!skipBrowser) {
+        saveSpaceSave(previewSave);
+      }
+      boot = {
+        save: previewSave,
+        hasExistingSave: true,
+        initialScreen: 'playing',
+        initialMode: previewSave.lastMode || 'planet_flight',
+        initialToast: null,
+        initialMissionResultModal: null,
+        initialSound: 'none',
+        source: 'autostart',
+      };
+    } else {
+      boot = {
+        save: previewSave,
+        hasExistingSave: Boolean(existing),
+        initialScreen: 'title',
+        initialMode: previewSave.lastMode || 'planet_flight',
+        initialToast: null,
+        initialMissionResultModal: null,
+        initialSound: 'none',
+        source: 'default',
+      };
+    }
+  }
+
+  if (isDefaultRuntimeCall) {
+    cachedBootResult = boot;
+  }
+  return boot;
 }
 
 function inferSizeClassFromLegacyPlanet(planet: Partial<PlanetData>): {
