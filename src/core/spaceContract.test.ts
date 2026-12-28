@@ -378,7 +378,7 @@ test('Mission bridge routes alien adventure missions to STAGE4_QUESTS_URL with o
   assert.equal(decoded.hero.heroLevel, 15);
 });
 
-test('Homeworld landing routes mode=home_visit to STAGE2_HOME_URL with surviving squad, DNA bonus, and origin returnUrl', () => {
+test('Homeworld landing routes mode=home_visit to STAGE2_HOME_URL with absoluteDna/stage2DnaReserve only (no bonus fields)', () => {
   const save = createDefaultTestSave();
   save.stage2DnaReserve = 2450;
   save.dnaPoints = 2450;
@@ -391,8 +391,10 @@ test('Homeworld landing routes mode=home_visit to STAGE2_HOME_URL with surviving
   assert.equal(mission.mode, 'home_visit');
   assert.equal(autoMission.mode, 'home_visit');
   assert.equal(mission.returnUrl, origin);
-  assert.equal(mission.dnaBonus, 2450);
-  assert.equal(mission.dnaPoints, 2450);
+  assert.equal(mission.absoluteDna, 2450);
+  assert.equal(mission.stage2DnaReserve, 2450);
+  assert.equal('dnaBonus' in mission, false);
+  assert.equal('dnaPoints' in mission, false);
   assert.equal(mission.squad.length, save.squad.length);
   assert.ok(mission.missionInstanceId.startsWith('home_'));
 
@@ -402,16 +404,21 @@ test('Homeworld landing routes mode=home_visit to STAGE2_HOME_URL with surviving
   const decoded = decodeBase64UrlUtf8<typeof mission>(url.split('#mission=')[1]);
   assert.equal(decoded.mode, 'home_visit');
   assert.equal(decoded.returnUrl, origin);
-  assert.equal(decoded.dnaBonus, 2450);
+  assert.equal(decoded.absoluteDna, 2450);
+  assert.equal(decoded.stage2DnaReserve, 2450);
+  assert.equal('dnaBonus' in decoded, false);
   assert.equal(decoded.squad.length, save.squad.length);
 });
 
-test('home_resupply #result= updates squad & hero without altering galaxy conquest status and returns to homeworld orbit', () => {
+test('home_resupply #result= overwrites DNA strictly, ignores old missionInstanceId & dnaLoot, and dedupes via resupplyId', () => {
   const save = createDefaultTestSave();
+  save.stage2DnaReserve = 2450;
+  save.dnaPoints = 2450;
+  // Симулируем, что этот missionInstanceId уже был в processedMissionIds ранее — home_resupply НЕ должен блокироваться им!
+  save.processedMissionIds.push('home_mission_reused_01');
   const homeworld = save.galaxy[0].planets[0];
   const remoteSystem = save.galaxy[3];
   const remotePlanet = remoteSystem.planets[0];
-  // Симулируем, что игрок ранее был в далёкой системе, а одна из планет уже захвачена
   save.currentSystemId = remoteSystem.id;
   save.currentPlanetId = remotePlanet.id;
   save.galaxy[1].planets[0].conquered = true;
@@ -419,11 +426,13 @@ test('home_resupply #result= updates squad & hero without altering galaxy conque
   const galaxySnapshotBefore = JSON.stringify(save.galaxy);
 
   const resupplyResult: AdventureToSpaceResult = {
-    missionInstanceId: 'home_resupply_001',
+    missionInstanceId: 'home_mission_reused_01',
+    resupplyId: 'resupply_001',
     planetId: remotePlanet.id,
     status: 'home_resupply',
     xpGained: 0,
-    dnaLoot: 0,
+    dnaLoot: 9999, // MUST be strictly ignored for home_resupply!
+    absoluteDna: 890,
     creditsLoot: 0,
     relics: [],
     capturedCreatures: [],
@@ -464,7 +473,6 @@ test('home_resupply #result= updates squad & hero without altering galaxy conque
         intellect: 46,
         leadership: 40,
       },
-      dnaPoints: 890,
     },
   };
 
@@ -477,18 +485,50 @@ test('home_resupply #result= updates squad & hero without altering galaxy conque
   assert.equal(first.nextSave.currentSystemId, save.galaxy[0].id);
   assert.equal(first.nextSave.currentPlanetId, homeworld.id);
   assert.equal(first.nextSave.lastMode, 'planet_flight');
-  // Обновлены отряд и капитан
+  // Обновлены отряд, капитан и ДНК (строго перезаписано 890, без суммирования с 2450 или dnaLoot 9999)
   assert.equal(first.nextSave.squad.length, 2);
   assert.equal(first.nextSave.squad[1].name, 'Новый Гвардеец');
   assert.equal(first.nextSave.species, 'Огненный Плавник II');
   assert.equal(first.nextSave.heroLevel, 19);
   assert.equal(first.nextSave.appearance.primaryColor, '#48BFE3');
   assert.equal(first.nextSave.stats.intellect, 46);
+  assert.equal(first.nextSave.stage2DnaReserve, 890);
   assert.equal(first.nextSave.dnaPoints, 890);
+  assert.ok(first.nextSave.processedMissionIds.includes('resupply_001'));
 
-  // Повторная обработка (F5) игнорируется
+  // Повторная обработка того же resupplyId (F5) игнорируется
   const second = applyAdventureResultToSave(first.nextSave, resupplyResult);
   assert.equal(second.applied, false);
+
+  // Новый resupplyId с тем же missionInstanceId и absoluteDna: 0 (потратил всё ДНК в Игре 2) снова применяется!
+  const spentAll = applyAdventureResultToSave(first.nextSave, {
+    ...resupplyResult,
+    resupplyId: 'resupply_002',
+    absoluteDna: 0,
+    dnaLoot: 777,
+  });
+  assert.equal(spentAll.applied, true);
+  assert.equal(spentAll.nextSave.stage2DnaReserve, 0);
+
+  // Повторный #dna= из Игры 2 при существующем save также строго перезаписывает stage2DnaReserve (НЕ +=)
+  const relaunched = applyStage2PayloadToSave(
+    {
+      source: 'evo_shore_stage2',
+      version: 2,
+      species: save.species,
+      diet: save.diet,
+      appearance: save.appearance,
+      heroLevel: 20,
+      stats: save.stats,
+      dnaPoints: 120,
+      absoluteDna: 345,
+      eraIndex: 6,
+      squad: save.squad,
+    },
+    save.galaxy,
+    first.nextSave,
+  );
+  assert.equal(relaunched.stage2DnaReserve, 345);
 });
 
 test('DNA converter strictly exchanges 10 Stage 2 DNA = 1 Space Money with remainder preserved', () => {

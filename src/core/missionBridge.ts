@@ -78,7 +78,7 @@ export function parseIncomingHash(rawHash: string): IncomingHashEvent {
     const encoded = hash.slice(7);
     try {
       const result = decodeBase64UrlUtf8<AdventureToSpaceResult>(encoded);
-      if (!result || typeof result !== 'object' || !result.missionInstanceId) {
+      if (!result || typeof result !== 'object' || (!result.missionInstanceId && !result.resupplyId)) {
         return { type: 'error', message: 'Некорректная квитанция возврата #result=.' };
       }
       return { type: 'result', result };
@@ -426,13 +426,19 @@ export function buildHomeVisitMission(
   planet: PlanetData,
   returnUrl: string,
 ): SpaceToAdventureMission {
-  const accumulatedDna = Math.max(0, Math.round(save.stage2DnaReserve ?? save.dnaPoints ?? 0));
+  const currentDna = Math.max(0, Math.round(save.stage2DnaReserve ?? 0));
   const shipCrewCapacity = getShipCrewCapacity(
     save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
   );
+  const missionInstanceId = `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  console.log('[DNA-SYNC Stage3] send home_visit', {
+    missionInstanceId,
+    absoluteDna: currentDna,
+    stage2DnaReserve: currentDna,
+  });
   return {
     mode: 'home_visit',
-    missionInstanceId: `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    missionInstanceId,
     returnUrl,
     planetId: planet.id,
     planetName: planet.name,
@@ -442,8 +448,8 @@ export function buildHomeVisitMission(
     skyColor: planet.skyColor,
     questType: planet.questType,
     difficulty: planet.difficulty,
-    dnaBonus: accumulatedDna,
-    dnaPoints: accumulatedDna,
+    absoluteDna: currentDna,
+    stage2DnaReserve: currentDna,
     shipCrewCapacity,
     hero: {
       species: save.species,

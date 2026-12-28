@@ -66,6 +66,8 @@ export interface Stage2ToSpacePayload {
   heroLevel: number;
   stats: CoreStats;
   dnaPoints: number;
+  /** Абсолютный актуальный баланс ДНК из Игры 2 (приоритетнее dnaPoints) */
+  absoluteDna?: number;
   pearls?: number;
   eraIndex: number;
   squad: Stage2SquadTransfer[];
@@ -99,9 +101,9 @@ export interface SpaceToAdventureMission {
   skyColor: string;
   questType: AdventureQuestType;
   difficulty: number; // 1..5
-  /** Накопленный бонус ДНК для траты на родной базе при mode === 'home_visit' */
-  dnaBonus?: number;
-  dnaPoints?: number;
+  /** Абсолютный актуальный запас ДНК для синхронизации при mode === 'home_visit' (без бонусных полей) */
+  absoluteDna?: number;
+  stage2DnaReserve?: number;
   /** Максимальная вместимость десантного отсека корабля (3..6 бойцов) */
   shipCrewCapacity?: number;
   hero: {
@@ -131,10 +133,15 @@ export interface AdventureHeroUpdate {
 /** Квитанция возврата, которую Игра 2 присылает обратно в Игру 3 через #result= */
 export interface AdventureToSpaceResult {
   missionInstanceId: string;
+  /** Отдельный идентификатор возврата с родной планеты (не блокируется старым missionInstanceId) */
+  resupplyId?: string;
   planetId: string;
   status: 'victory' | 'evacuated' | 'defeat' | 'home_resupply';
   xpGained: number;
   dnaLoot: number;
+  /** Абсолютный остаток ДНК после визита на родную планету (строго перезаписывает stage2DnaReserve) */
+  absoluteDna?: number;
+  dnaPoints?: number;
   creditsLoot: number;
   relics: string[];
   capturedCreatures: string[];
@@ -1436,7 +1443,17 @@ export function applyStage2PayloadToSave(
   const startingMoney = existingSave
     ? Math.max(0, existingSave.money ?? existingSave.credits ?? INITIAL_SPACE_MONEY)
     : INITIAL_SPACE_MONEY;
-  const importedDnaReserve = Math.max(0, Math.round(payload.dnaPoints || 0));
+  const incomingDna = payload.absoluteDna ?? payload.dnaPoints;
+  const prevDnaReserve = existingSave?.stage2DnaReserve ?? existingSave?.dnaPoints ?? 0;
+  const importedDnaReserve =
+    typeof incomingDna === 'number' && Number.isFinite(incomingDna) && incomingDna >= 0
+      ? Math.max(0, Math.round(incomingDna))
+      : Math.max(0, Math.round(prevDnaReserve));
+  console.log('[DNA-SYNC Stage3] recv #dna=', {
+    incoming: incomingDna ?? null,
+    prev: existingSave?.stage2DnaReserve ?? null,
+    next: importedDnaReserve,
+  });
 
   const rawShipConfig =
     existingSave?.shipConfig ?? createShipConfigFromAppearance(payload.appearance);
@@ -1543,23 +1560,24 @@ export function applyAdventureResultToSave(
   save: SpaceSaveState,
   result: AdventureToSpaceResult,
 ): { nextSave: SpaceSaveState; applied: boolean; planetName: string } {
-  if (save.processedMissionIds.includes(result.missionInstanceId)) {
-    const existingPlanet =
-      result.status === 'home_resupply'
-        ? findHomeworldInGalaxy(save.galaxy)
-        : findPlanetInGalaxy(save.galaxy, result.planetId);
-    return {
-      nextSave: save,
-      applied: false,
-      planetName: existingPlanet?.planet.name ?? 'Неизвестная планета',
-    };
-  }
-
-  // Возврат с Родной планеты (База / Наём отряда / Переодевание) — без сброса и изменения галактики
+  // Возврат с Родной планеты (База / Наём отряда / Переодевание) — без сброса и изменения галактики.
+  // НЕ блокируем старым missionInstanceId — проверяем отдельный result.resupplyId!
   if (result.status === 'home_resupply') {
     const home =
       findHomeworldInGalaxy(save.galaxy) ?? findPlanetInGalaxy(save.galaxy, result.planetId);
     const homeName = home?.planet.name ?? 'Родная планета';
+
+    const resupplyKey =
+      typeof result.resupplyId === 'string' && result.resupplyId.trim().length > 0
+        ? result.resupplyId.trim()
+        : null;
+    if (resupplyKey && save.processedMissionIds.includes(resupplyKey)) {
+      return {
+        nextSave: save,
+        applied: false,
+        planetName: homeName,
+      };
+    }
 
     const nextSpecies = result.hero?.species?.trim() || save.species;
     const nextDiet = result.hero?.diet || save.diet;
@@ -1577,10 +1595,21 @@ export function applyAdventureResultToSave(
       result.hero?.heroPartsSnapshot !== undefined
         ? result.hero.heroPartsSnapshot
         : save.heroPartsSnapshot;
+
+    const incomingDna = result.absoluteDna ?? result.dnaPoints ?? result.hero?.dnaPoints;
+    const prevDnaReserve = Math.max(0, Math.round(save.stage2DnaReserve ?? 0));
     const nextDnaReserve =
-      typeof result.hero?.dnaPoints === 'number'
-        ? Math.max(0, Math.round(result.hero.dnaPoints))
-        : (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + Math.max(0, result.dnaLoot || 0);
+      typeof incomingDna === 'number' && Number.isFinite(incomingDna) && incomingDna >= 0
+        ? Math.max(0, Math.round(incomingDna))
+        : prevDnaReserve;
+    console.log('[DNA-SYNC Stage3] recv #result=home_resupply', {
+      resupplyId: resupplyKey,
+      missionInstanceId: result.missionInstanceId ?? null,
+      incoming: incomingDna ?? null,
+      prev: prevDnaReserve,
+      next: nextDnaReserve,
+    });
+
     const nextMoney = (save.money ?? save.credits ?? 0) + Math.max(0, result.creditsLoot || 0);
 
     const shipCrewCapacity = getShipCrewCapacity(
@@ -1618,11 +1647,22 @@ export function applyAdventureResultToSave(
       // Галактика и статус захвата планет не трогаем — возвращаем корабль на орбиту родной планеты
       currentSystemId: home?.system.id ?? save.currentSystemId,
       currentPlanetId: home?.planet.id ?? save.currentPlanetId,
-      processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+      processedMissionIds: resupplyKey
+        ? [...save.processedMissionIds, resupplyKey]
+        : save.processedMissionIds,
       lastMode: 'planet_flight',
     };
 
     return { nextSave, applied: true, planetName: homeName };
+  }
+
+  if (save.processedMissionIds.includes(result.missionInstanceId)) {
+    const existingPlanet = findPlanetInGalaxy(save.galaxy, result.planetId);
+    return {
+      nextSave: save,
+      applied: false,
+      planetName: existingPlanet?.planet.name ?? 'Неизвестная планета',
+    };
   }
 
   // СТРОГАЯ СТРАХОВКА ПРИ ПОРАЖЕНИИ: начисляем ТОЛЬКО xpGained и обновляем выживший squad;
