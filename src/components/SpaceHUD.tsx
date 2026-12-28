@@ -68,6 +68,7 @@ interface SpaceHUDProps {
   onDevRaisePlanetT: () => void;
   onDevUpgradeShip: () => void;
   onDevSpawnBossWave: () => void;
+  onDevResetQuestCooldowns: () => void;
   onDevTestVictoryReturn: () => void;
 }
 
@@ -97,6 +98,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
   onDevRaisePlanetT,
   onDevUpgradeShip,
   onDevSpawnBossWave,
+  onDevResetQuestCooldowns,
   onDevTestVictoryReturn,
 }) => {
   const [showSquadModal, setShowSquadModal] = useState(false);
@@ -451,6 +453,17 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                 className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#2B1926] hover:bg-[#3B2135] border border-[#FF595E]/40 text-xs font-semibold text-[#FF9496] cursor-pointer"
               >
                 Вызвать Босс-волну с крейсерами
+              </button>
+              <button
+                type="button"
+                data-testid="dev-reset-cooldowns-btn"
+                onClick={() => {
+                  onDevResetQuestCooldowns();
+                  setShowDevMenu(false);
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#1A2D3D] hover:bg-[#243E54] text-xs font-medium text-[#F5C242] cursor-pointer"
+              >
+                Сбросить КД высадок
               </button>
               <button
                 type="button"

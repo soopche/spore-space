@@ -79,7 +79,32 @@ export interface Stage2ToSpacePayload {
   heroPartsSnapshot?: unknown[];
 }
 
-export type PlanetBiome = 'lush' | 'volcanic' | 'ice' | 'desert' | 'toxic' | 'crystal';
+export type PlanetBiome =
+  | 'lush'
+  | 'volcanic'
+  | 'ice'
+  | 'desert'
+  | 'toxic'
+  | 'crystal'
+  | 'ocean';
+
+export type PlanetTemplateId =
+  | 'p01_lava_labyrinth'
+  | 'p02_ice_boss_arena'
+  | 'p03_crystal_ruins_puzzle'
+  | 'p04_toxic_fortress'
+  | 'p05_desert_safari'
+  | 'p06_sky_islands_wings'
+  | 'p07_abyss_reef'
+  | 'p08_magma_caldera'
+  | 'p09_sunken_citadel'
+  | 'p10_shadow_catacombs'
+  | 'p11_aether_spires'
+  | 'p12_twin_colosseum';
+
+/** Кулдаун повторной высадки на чужую планету-квест (5 минут) */
+export const QUEST_COOLDOWN_MS = 5 * 60 * 1000;
+
 export type AdventureQuestType =
   | 'labyrinth'
   | 'super_boss'
@@ -89,13 +114,15 @@ export type AdventureQuestType =
 
 export type SpaceMissionMode = 'adventure' | 'home_visit';
 
-/** Билет на высадку (приключение или визит на родную базу), который Игра 3 отправляет в Игру 2 через #mission= */
+/** Билет на высадку (приключение или визит на родную базу), который Игра 3 отправляет в Игру 2/4 через #mission= */
 export interface SpaceToAdventureMission {
   mode: SpaceMissionMode;
   missionInstanceId: string;
   returnUrl: string;
   planetId: string;
   planetName: string;
+  /** Шаблон локации 4-го сайта (12 планет-испытаний) для mode === 'adventure' */
+  planetTemplateId?: PlanetTemplateId;
   seed: number;
   biome: PlanetBiome;
   gravity: number; // 0.55 .. 1.35
@@ -341,6 +368,10 @@ export interface PlanetData {
   scanned: boolean;
   conquered: boolean;
   isHomeworld?: boolean;
+  /** Детерминированный ID шаблона 4-го сайта (12 планет-квестов) */
+  planetTemplateId?: PlanetTemplateId;
+  /** Timestamp (Date.now() мс), до которого повторная высадка на чужую планету заблокирована (5 мин) */
+  questCooldownUntil?: number;
   pois: PlanetPOI[];
   surfaceEntities: PlanetSurfaceEntity[];
 }
@@ -1576,12 +1607,50 @@ export function applyStage2PayloadToSave(
   };
 }
 
+export function getPlanetQuestCooldownRemainingSec(
+  planet: Pick<PlanetData, 'isHomeworld' | 'questCooldownUntil'>,
+  nowMs = Date.now(),
+): number {
+  if (planet.isHomeworld) return 0;
+  const until = planet.questCooldownUntil;
+  if (typeof until !== 'number' || !Number.isFinite(until) || until <= nowMs) return 0;
+  return Math.max(0, Math.ceil((until - nowMs) / 1000));
+}
+
+export function formatCooldownShort(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function applyQuestCooldownToGalaxy(
+  galaxy: StarSystemData[],
+  planetId: string,
+  nowMs = Date.now(),
+): StarSystemData[] {
+  if (!planetId) return galaxy;
+  const cooldownUntil = nowMs + QUEST_COOLDOWN_MS;
+  return galaxy.map((sys) => {
+    if (!sys.planets.some((p) => p.id === planetId)) return sys;
+    return {
+      ...sys,
+      planets: sys.planets.map((p) =>
+        p.id === planetId && !p.isHomeworld
+          ? { ...p, questCooldownUntil: cooldownUntil }
+          : p,
+      ),
+    };
+  });
+}
+
 export function applyAdventureResultToSave(
   save: SpaceSaveState,
   result: AdventureToSpaceResult,
+  nowMs = Date.now(),
 ): { nextSave: SpaceSaveState; applied: boolean; planetName: string } {
   // Возврат с Родной планеты (База / Наём отряда / Переодевание) — без сброса и изменения галактики.
-  // НЕ блокируем старым missionInstanceId — проверяем отдельный result.resupplyId!
+  // НЕ блокируем старым missionInstanceId — проверяем отдельный result.resupplyId! КД на дом НЕ вешается!
   if (result.status === 'home_resupply') {
     const home =
       findHomeworldInGalaxy(save.galaxy) ?? findPlanetInGalaxy(save.galaxy, result.planetId);
@@ -1693,7 +1762,7 @@ export function applyAdventureResultToSave(
     };
   }
 
-  // СТРОГАЯ СТРАХОВКА ПРИ ПОРАЖЕНИИ: начисляем ТОЛЬКО xpGained и обновляем выживший squad;
+  // СТРОГАЯ СТРАХОВКА ПРИ ПОРАЖЕНИИ: начисляем ТОЛЬКО xpGained, обновляем выживший squad и вешаем КД 5 мин;
   // creditsLoot, dnaLoot, relics, capturedCreatures и planetConquered полностью игнорируются (0 ресурсов).
   if (result.status === 'defeat') {
     const foundDefeat = findPlanetInGalaxy(save.galaxy, result.planetId);
@@ -1712,11 +1781,14 @@ export function applyAdventureResultToSave(
       ? result.squadSurvivors.slice(0, shipCrewCapacity).map((m) => ({ ...m }))
       : save.squad;
 
+    const galaxyWithCooldown = applyQuestCooldownToGalaxy(save.galaxy, result.planetId, nowMs);
+
     const nextSave: SpaceSaveState = {
       ...save,
       heroLevel: nextLevel,
       heroXp: remainderXp,
       squad: nextSquad,
+      galaxy: galaxyWithCooldown,
       currentSystemId: foundDefeat?.system.id ?? save.currentSystemId,
       currentPlanetId: foundDefeat?.planet.id ?? save.currentPlanetId,
       processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
@@ -1747,6 +1819,7 @@ export function applyAdventureResultToSave(
   }
 
   const nextRelics = [...save.relics, ...(result.relics || [])];
+  const questCooldownUntil = nowMs + QUEST_COOLDOWN_MS;
 
   const nextGalaxy: StarSystemData[] = save.galaxy.map((sys) => {
     const hasPlanet = sys.planets.some((p) => p.id === result.planetId);
@@ -1759,6 +1832,7 @@ export function applyAdventureResultToSave(
         ...p,
         conquered,
         scanned: true,
+        questCooldownUntil: p.isHomeworld ? undefined : questCooldownUntil,
         owner: conquered ? ('player' as const) : p.owner,
         factionId: conquered ? null : p.factionId,
         colonyCount: conquered ? Math.max(1, p.colonyCount) : p.colonyCount,

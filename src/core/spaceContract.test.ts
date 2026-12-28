@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   AdventureToSpaceResult,
   BASE_SHIP_BUILD_BUDGET,
+  PlanetTemplateId,
+  QUEST_COOLDOWN_MS,
   SHIP_FUEL_TANKS,
   SHIP_MISSILE_PODS,
   SHIP_TERRAFORM_GUNS,
@@ -16,13 +18,17 @@ import {
   computeShipStats,
   decodeBase64UrlUtf8,
   encodeBase64UrlUtf8,
+  formatCooldownShort,
+  getPlanetQuestCooldownRemainingSec,
   getShipBuildBudget,
   grantShipProgress,
 } from './spaceContract';
 import {
+  PLANET_TEMPLATE_META,
   calculateSystemDistance,
   calculateWarpEnergyCost,
   generateGalaxy,
+  resolvePlanetTemplateId,
 } from './galaxyGenerator';
 import {
   SPACE_FACTION_IDS,
@@ -1132,8 +1138,21 @@ test('Crew Bay progression (3->4->5->6), Stage 2 mission bridge shipCrewCapacity
   assert.deepEqual(afterDefeat.nextSave.cargo, beforeDefeat.cargo);
   assert.equal(afterDefeat.nextSave.shipXp, beforeDefeat.shipXp);
   assert.equal(afterDefeat.nextSave.shipBuildBonusPoints, beforeDefeat.shipBuildBonusPoints);
-  assert.equal(JSON.stringify(afterDefeat.nextSave.galaxy), galaxyBefore);
-  assert.equal(afterDefeat.nextSave.galaxy[2].planets[0].conquered, targetPlanet.conquered);
+  // Единственное изменение галактики при поражении — 5-минутный КД на целевую планету; захват и владелец не меняются!
+  const defeatTargetAfter = afterDefeat.nextSave.galaxy[2].planets[0];
+  assert.ok(
+    typeof defeatTargetAfter.questCooldownUntil === 'number' &&
+      defeatTargetAfter.questCooldownUntil > Date.now(),
+    'defeat must set 5-min questCooldownUntil on target planet',
+  );
+  const galaxyWithoutCooldown = afterDefeat.nextSave.galaxy.map((sys) => ({
+    ...sys,
+    planets: sys.planets.map((pl) =>
+      pl.id === targetPlanet.id ? { ...pl, questCooldownUntil: targetPlanet.questCooldownUntil } : pl,
+    ),
+  }));
+  assert.equal(JSON.stringify(galaxyWithoutCooldown), galaxyBefore);
+  assert.equal(defeatTargetAfter.conquered, targetPlanet.conquered);
 });
 
 test('bootstrapSpaceState() parses #dna=/#result= from hash & search synchronously, skips title screen, caches once, and surfaces parse errors', () => {
@@ -1223,4 +1242,185 @@ test('bootstrapSpaceState() parses #dna=/#result= from hash & search synchronous
   const cachedB = bootstrapSpaceState();
   assert.strictEqual(cachedA, cachedB);
   resetBootstrapCacheForTests();
+});
+
+test('5-min planet quest cooldown, Ocean biome (~20%), and all 12 Stage 4 planet templates', () => {
+  const save = createDefaultTestSave();
+  const homeworld = save.galaxy[0].planets[0];
+  const allPlanets = save.galaxy.flatMap((s) => s.planets);
+
+  // 1. Океанский биом присутствует (~15..28% галактики), даёт синюю плазму и корректный шаблон
+  const oceanPlanets = allPlanets.filter((p) => p.biome === 'ocean');
+  const oceanRatio = oceanPlanets.length / allPlanets.length;
+  assert.ok(
+    oceanRatio >= 0.14 && oceanRatio <= 0.30,
+    `Expected ~20% ocean worlds, got ${(oceanRatio * 100).toFixed(1)}% (${oceanPlanets.length}/${allPlanets.length})`,
+  );
+  for (const op of oceanPlanets) {
+    assert.equal(op.resourceType, 'blue', 'Ocean planet must produce blue plasma');
+    assert.ok(
+      op.planetTemplateId === 'p07_abyss_reef' || op.planetTemplateId === 'p09_sunken_citadel',
+      `Unexpected ocean template ${op.planetTemplateId}`,
+    );
+  }
+
+  // 2. Все 12 шаблонов 4-го сайта описаны и детерминированно достижимы через resolvePlanetTemplateId
+  const all12Ids: PlanetTemplateId[] = [
+    'p01_lava_labyrinth',
+    'p02_ice_boss_arena',
+    'p03_crystal_ruins_puzzle',
+    'p04_toxic_fortress',
+    'p05_desert_safari',
+    'p06_sky_islands_wings',
+    'p07_abyss_reef',
+    'p08_magma_caldera',
+    'p09_sunken_citadel',
+    'p10_shadow_catacombs',
+    'p11_aether_spires',
+    'p12_twin_colosseum',
+  ];
+  for (const id of all12Ids) {
+    assert.ok(PLANET_TEMPLATE_META[id]?.name.length > 0, `Missing template meta for ${id}`);
+  }
+  const resolvedSet = new Set<PlanetTemplateId>([
+    resolvePlanetTemplateId({ biome: 'volcanic', owner: 'wild', factionId: null, difficulty: 2, seed: 1 }),
+    resolvePlanetTemplateId({ biome: 'volcanic', owner: 'wild', factionId: null, difficulty: 4, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'ice', owner: 'wild', factionId: null, difficulty: 2, seed: 1 }),
+    resolvePlanetTemplateId({ biome: 'crystal', owner: 'wild', factionId: null, difficulty: 2, seed: 3 }),
+    resolvePlanetTemplateId({ biome: 'crystal', owner: 'wild', factionId: null, difficulty: 2, seed: 4 }),
+    resolvePlanetTemplateId({ biome: 'crystal', owner: 'wild', factionId: null, difficulty: 2, seed: 5 }),
+    resolvePlanetTemplateId({ biome: 'toxic', owner: 'wild', factionId: null, difficulty: 2, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'desert', owner: 'wild', factionId: null, difficulty: 2, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'desert', owner: 'wild', factionId: null, difficulty: 4, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'lush', owner: 'wild', factionId: null, difficulty: 2, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'ocean', owner: 'wild', factionId: null, difficulty: 2, seed: 2 }),
+    resolvePlanetTemplateId({ biome: 'ocean', owner: 'hostile', factionId: 'zark', difficulty: 3, seed: 2 }),
+  ]);
+  for (const id of all12Ids) {
+    assert.ok(resolvedSet.has(id), `Template ${id} must be reachable via resolvePlanetTemplateId`);
+  }
+
+  // 3. Миграция старых сохранений без planetTemplateId аккуратно проставляет шаблоны
+  const legacyClone = JSON.parse(JSON.stringify(save)) as typeof save;
+  for (const sys of legacyClone.galaxy) {
+    for (const pl of sys.planets) {
+      delete pl.planetTemplateId;
+    }
+  }
+  const migrated = migrateSpaceSave(legacyClone);
+  assert.ok(migrated);
+  assert.ok(migrated.galaxy.flatMap((s) => s.planets).every((p) => Boolean(p.planetTemplateId)));
+
+  // 4. Билет #mission= на чужую океанскую планету содержит planetTemplateId
+  const oceanTarget = oceanPlanets[0];
+  const mission = buildAdventureMission(save, oceanTarget, 'https://spore-space.vercel.app');
+  assert.equal(mission.planetTemplateId, oceanTarget.planetTemplateId);
+  assert.equal(mission.biome, 'ocean');
+
+  // 5. КД 5 минут вешается на victory, defeat, evacuated (через bootstrapSpaceState) и НИКОГДА на home_resupply / homeworld
+  const t0 = 1_700_000_000_000;
+  const targetA = save.galaxy[0].planets[1];
+  const targetB = save.galaxy[0].planets[2];
+  const targetC = save.galaxy[1].planets[0];
+
+  const afterWin = applyAdventureResultToSave(
+    save,
+    {
+      missionInstanceId: 'cd_win_1',
+      planetId: targetA.id,
+      status: 'victory',
+      xpGained: 100,
+      dnaLoot: 20,
+      creditsLoot: 200,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: false,
+      squadSurvivors: save.squad,
+    },
+    t0,
+  );
+  const plA = afterWin.nextSave.galaxy[0].planets[1];
+  assert.equal(plA.questCooldownUntil, t0 + QUEST_COOLDOWN_MS);
+  assert.equal(getPlanetQuestCooldownRemainingSec(plA, t0 + 7000), 293);
+  assert.equal(formatCooldownShort(293), '4:53');
+  assert.equal(getPlanetQuestCooldownRemainingSec(plA, t0 + QUEST_COOLDOWN_MS + 1), 0);
+
+  const afterEvac = applyAdventureResultToSave(
+    afterWin.nextSave,
+    {
+      missionInstanceId: 'cd_evac_1',
+      planetId: targetB.id,
+      status: 'evacuated',
+      xpGained: 40,
+      dnaLoot: 0,
+      creditsLoot: 0,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: false,
+      squadSurvivors: save.squad,
+    },
+    t0,
+  );
+  assert.equal(afterEvac.nextSave.galaxy[0].planets[2].questCooldownUntil, t0 + QUEST_COOLDOWN_MS);
+
+  const afterDef = applyAdventureResultToSave(
+    afterEvac.nextSave,
+    {
+      missionInstanceId: 'cd_def_1',
+      planetId: targetC.id,
+      status: 'defeat',
+      xpGained: 50,
+      dnaLoot: 500,
+      creditsLoot: 500,
+      relics: ['Fake'],
+      capturedCreatures: [],
+      planetConquered: true,
+      squadSurvivors: save.squad,
+    },
+    t0,
+  );
+  assert.equal(afterDef.nextSave.galaxy[1].planets[0].questCooldownUntil, t0 + QUEST_COOLDOWN_MS);
+
+  // home_resupply НИКОГДА не вешает КД на родную планету
+  const afterHome = applyAdventureResultToSave(
+    afterDef.nextSave,
+    {
+      missionInstanceId: 'cd_home_1',
+      planetId: homeworld.id,
+      status: 'home_resupply',
+      xpGained: 0,
+      dnaLoot: 0,
+      creditsLoot: 0,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: false,
+      squadSurvivors: save.squad,
+    },
+    t0,
+  );
+  assert.equal(afterHome.nextSave.galaxy[0].planets[0].questCooldownUntil, undefined);
+  assert.equal(getPlanetQuestCooldownRemainingSec(afterHome.nextSave.galaxy[0].planets[0], t0), 0);
+
+  // Проверка через bootstrapSpaceState (#result= от 4-го сайта)
+  resetBootstrapCacheForTests();
+  const bootEvac = bootstrapSpaceState({
+    hash: `#result=${encodeBase64UrlUtf8({
+      missionInstanceId: 'boot_cd_check_1',
+      planetId: oceanTarget.id,
+      status: 'evacuated',
+      xpGained: 30,
+      dnaLoot: 0,
+      creditsLoot: 0,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: false,
+    })}`,
+    search: '',
+    existingSave: save,
+    skipBrowserSideEffects: true,
+  });
+  const bootOceanPl = bootEvac.save.galaxy
+    .flatMap((s) => s.planets)
+    .find((p) => p.id === oceanTarget.id);
+  assert.ok(bootOceanPl && getPlanetQuestCooldownRemainingSec(bootOceanPl) > 290);
 });

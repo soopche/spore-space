@@ -178,6 +178,7 @@ export function getPlanetResourceType(
   sizeClass: PlanetSizeClass,
   seed: number,
 ): ResourceType {
+  if (biome === 'ocean') return 'blue';
   if (biome === 'crystal') return 'purple';
   if (sizeClass === 'giant' && Math.abs(seed) % 3 === 0) return 'purple';
   switch (biome) {

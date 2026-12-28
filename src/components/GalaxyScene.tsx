@@ -17,14 +17,18 @@ import {
   ShipComputedStats,
   ShipConfig,
   StarSystemData,
+  formatCooldownShort,
+  getPlanetQuestCooldownRemainingSec,
 } from '../core/spaceContract';
 import {
   BIOME_META,
   OWNER_META,
   PLANET_SIZE_META,
+  PLANET_TEMPLATE_META,
   QUEST_META,
   calculateSystemDistance,
   calculateWarpEnergyCost,
+  resolvePlanetTemplateId,
 } from '../core/galaxyGenerator';
 import { RESOURCE_META, ShipTechLevels, getFuelTankCapacity } from '../core/spaceEconomy';
 import {
@@ -84,6 +88,12 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
   const [selectedSystemId, setSelectedSystemId] = useState<string>(currentSystemId);
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>(currentPlanetId);
   const [showSystemList, setShowSystemList] = useState(false);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setCooldownNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const currentSystem = useMemo(
     () => galaxy.find((s) => s.id === currentSystemId) ?? galaxy[0],
@@ -825,6 +835,7 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                   const resMeta = RESOURCE_META[pl.resourceType];
                   const sizeMeta = PLANET_SIZE_META[pl.sizeClass];
                   const isPopulated = Boolean(pl.factionId) && pl.owner !== 'wild';
+                  const cdSec = getPlanetQuestCooldownRemainingSec(pl, cooldownNowMs);
                   return (
                     <div
                       key={pl.id}
@@ -839,6 +850,15 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                         <span className="text-[#DCEAF5] truncate">{pl.name}</span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 text-[10px]">
+                        {cdSec > 0 && (
+                          <span
+                            data-testid="galaxy-planet-cooldown"
+                            title="Кулдаун повторной высадки на планету"
+                            className="hud-num px-1.5 py-0.5 rounded bg-[#2B2214] border border-[#F5C242]/55 text-[#F5C242] font-bold leading-none"
+                          >
+                            ⏳ {formatCooldownShort(cdSec)}
+                          </span>
+                        )}
                         <span style={{ color: sizeMeta.badgeColor }}>{sizeMeta.shortLabel}</span>
                         {pl.owner === 'player' && pl.colonyCount > 0 ? (
                           <span className="hud-num text-[#54B878] font-bold">
@@ -946,23 +966,27 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
               </div>
 
               <div className="flex flex-wrap gap-1.5">
-                {currentSystem.planets.map((pl, i) => (
-                  <button
-                    key={pl.id}
-                    type="button"
-                    onClick={() => {
-                      spaceAudio.playClick();
-                      setSelectedPlanetId(pl.id);
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-display font-semibold cursor-pointer ${
-                      selectedPlanet.id === pl.id
-                        ? 'bg-[#F5C242] text-[#0F1B26]'
-                        : 'bg-[#152634] text-[#B8D0E0] hover:bg-[#1F374A]'
-                    }`}
-                  >
-                    Пл. {i + 1}
-                  </button>
-                ))}
+                {currentSystem.planets.map((pl, i) => {
+                  const tabCdSec = getPlanetQuestCooldownRemainingSec(pl, cooldownNowMs);
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => {
+                        spaceAudio.playClick();
+                        setSelectedPlanetId(pl.id);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-display font-semibold cursor-pointer flex items-center gap-1 ${
+                        selectedPlanet.id === pl.id
+                          ? 'bg-[#F5C242] text-[#0F1B26]'
+                          : 'bg-[#152634] text-[#B8D0E0] hover:bg-[#1F374A]'
+                      }`}
+                    >
+                      <span>Пл. {i + 1}</span>
+                      {tabCdSec > 0 && <span className="text-[10px]">⏳</span>}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="text-xs space-y-1.5 text-[#A5C0D4]">
@@ -993,12 +1017,31 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                     </span>
                   </div>
                 )}
-                <div className="flex justify-between">
-                  <span className="text-[#7E9DB3]">Наземный квест:</span>
-                  <span className="text-[#F5C242] font-medium">
-                    {QUEST_META[selectedPlanet.questType].label}
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#7E9DB3] shrink-0">Наземный квест:</span>
+                  <span className="text-[#F5C242] font-medium text-right truncate">
+                    {selectedPlanet.isHomeworld
+                      ? QUEST_META[selectedPlanet.questType].label
+                      : PLANET_TEMPLATE_META[
+                          selectedPlanet.planetTemplateId ?? resolvePlanetTemplateId(selectedPlanet)
+                        ].name}
                   </span>
                 </div>
+                {(() => {
+                  const selCdSec = getPlanetQuestCooldownRemainingSec(selectedPlanet, cooldownNowMs);
+                  if (selCdSec <= 0) return null;
+                  return (
+                    <div
+                      data-testid="system-planet-cooldown"
+                      className="flex justify-between items-center rounded-lg bg-[#2B2214] border border-[#F5C242]/50 px-2 py-1"
+                    >
+                      <span className="text-[#F5C242] font-semibold">КД высадки:</span>
+                      <span className="hud-num font-bold text-[#F5C242]">
+                        ⏳ {formatCooldownShort(selCdSec)}
+                      </span>
+                    </div>
+                  );
+                })()}
                 <div className="flex justify-between">
                   <span className="text-[#7E9DB3]">Сложность:</span>
                   <span className="hud-num text-[#EAF4FA]">★{selectedPlanet.difficulty}/5</span>

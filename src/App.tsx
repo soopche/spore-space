@@ -12,6 +12,7 @@ import {
   computePlanetTScore,
   computeShipStats,
   findPlanetInGalaxy,
+  getPlanetQuestCooldownRemainingSec,
   getShipBuildBudget,
   grantShipProgress,
 } from './core/spaceContract';
@@ -32,6 +33,7 @@ import {
   addResources,
   advanceGalaxyProduction,
   convertStage2DnaToMoney,
+  formatCountdownMMSS,
   getColonyUpgradeCost,
   getFuelTankCapacity,
   getRefuelCost,
@@ -1123,6 +1125,11 @@ export default function App() {
   // Мост высадки в Игру 2 (#mission=): приключение или визит на Родную базу (mode: 'home_visit')
   const handleTriggerStage2Landing = useCallback(() => {
     if (!save || !currentPlanet) return;
+    const cooldownSec = getPlanetQuestCooldownRemainingSec(currentPlanet);
+    if (!currentPlanet.isHomeworld && cooldownSec > 0) {
+      notify(`Повторная высадка на «${currentPlanet.name}» через ${formatCountdownMMSS(cooldownSec)}.`);
+      return;
+    }
     const savedState: SpaceSaveState = { ...save, lastMode: 'planet_flight' };
     saveSpaceSave(savedState);
 
@@ -1134,7 +1141,7 @@ export default function App() {
     const targetUrl = buildStage2MissionUrl(mission, origin);
 
     window.location.assign(targetUrl);
-  }, [save, currentPlanet]);
+  }, [save, currentPlanet, notify]);
 
   // ============================================================================
   // Dev-инструменты
@@ -1249,6 +1256,21 @@ export default function App() {
     setMode('planet_flight');
     setDevBossWaveTrigger((c) => c + 1);
     notify('ВНИМАНИЕ! Зафиксирован варп-сигнал БОСС-ФЛАГМАНА с эскортом крейсеров!', 5500);
+  }, [notify]);
+
+  const handleDevResetQuestCooldowns = useCallback(() => {
+    spaceAudio.playBuildStage();
+    setSave((prev) => {
+      if (!prev) return prev;
+      const nextGalaxy = prev.galaxy.map((sys) => ({
+        ...sys,
+        planets: sys.planets.map((pl) =>
+          pl.questCooldownUntil ? { ...pl, questCooldownUntil: undefined } : pl,
+        ),
+      }));
+      return { ...prev, galaxy: nextGalaxy };
+    });
+    notify('Dev: КД высадок на все планеты сброшен!');
   }, [notify]);
 
   const handleDevTestVictoryReturn = useCallback(() => {
@@ -1501,6 +1523,7 @@ export default function App() {
             onDevRaisePlanetT={handleDevRaisePlanetT}
             onDevUpgradeShip={handleDevUpgradeShip}
             onDevSpawnBossWave={handleDevSpawnBossWave}
+            onDevResetQuestCooldowns={handleDevResetQuestCooldowns}
             onDevTestVictoryReturn={handleDevTestVictoryReturn}
           />
 

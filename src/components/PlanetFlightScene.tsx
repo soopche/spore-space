@@ -25,6 +25,7 @@ import {
   Users,
   PawPrint,
   Leaf,
+  Hourglass,
 } from 'lucide-react';
 import {
   AnimalArchetype,
@@ -36,9 +37,16 @@ import {
   ShipConfig,
   clamp,
   computePlanetTScore,
+  getPlanetQuestCooldownRemainingSec,
   getSpeciesArchetypeLabel,
 } from '../core/spaceContract';
-import { BIOME_META, PLANET_SIZE_META, QUEST_META } from '../core/galaxyGenerator';
+import {
+  BIOME_META,
+  PLANET_SIZE_META,
+  PLANET_TEMPLATE_META,
+  QUEST_META,
+  resolvePlanetTemplateId,
+} from '../core/galaxyGenerator';
 import {
   MISSILE_COOLDOWN_SEC,
   RESOURCE_META,
@@ -320,6 +328,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const [fuelHud, setFuelHud] = useState<number>(shipEnergy);
   const [isBoostingHud, setIsBoostingHud] = useState<boolean>(false);
   const [isDescending, setIsDescending] = useState(false);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [orbitalShipsAlive, setOrbitalShipsAlive] = useState<number>(0);
   const [missileCooldownSec, setMissileCooldownSec] = useState<number>(0);
   const [waveBanner, setWaveBanner] = useState<string | null>(null);
@@ -1107,10 +1116,15 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       const qMeta = QUEST_META[p.questType];
       const resMeta = RESOURCE_META[p.resourceType];
       const sizeMeta = PLANET_SIZE_META[p.sizeClass];
+      const tplId = p.planetTemplateId ?? resolvePlanetTemplateId(p);
+      const tplMeta = PLANET_TEMPLATE_META[tplId];
+      const trialInfo = p.isHomeworld
+        ? `квест «${qMeta.label}»`
+        : `испытание «${tplMeta.name}» (${tplMeta.biomeLabel})`;
       onNotify(
         isFirstScan
-          ? `Сканирование: ${sizeMeta.label}, ресурс «${resMeta.name}», квест «${qMeta.label}» (+75 XP, +15 очк. сборки)`
-          : `Скан: ${sizeMeta.label}, ресурс «${resMeta.name}», T${p.tScore}, квест «${qMeta.label}»`,
+          ? `Сканирование: ${sizeMeta.label}, ресурс «${resMeta.name}», ${trialInfo} (+75 XP, +15 очк. сборки)`
+          : `Скан: ${sizeMeta.label}, ресурс «${resMeta.name}», T${p.tScore}, ${trialInfo}`,
       );
       return;
     }
@@ -3435,8 +3449,29 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     );
   };
 
+  // Живой 1-секундный тикер для обратного отсчёта 5-минутного КД высадки на планету
+  useEffect(() => {
+    setCooldownNowMs(Date.now());
+    if (planet.isHomeworld || !planet.questCooldownUntil || planet.questCooldownUntil <= Date.now()) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (planet.questCooldownUntil && now >= planet.questCooldownUntil) {
+        window.clearInterval(id);
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [planet.id, planet.isHomeworld, planet.questCooldownUntil]);
+
+  const questCooldownRemainingSec = getPlanetQuestCooldownRemainingSec(planet, cooldownNowMs);
+  const isQuestOnCooldown = !planet.isHomeworld && questCooldownRemainingSec > 0;
+  const planetTemplateId = planet.planetTemplateId ?? resolvePlanetTemplateId(planet);
+  const planetTemplateMeta = PLANET_TEMPLATE_META[planetTemplateId];
+
   const handleStage2Click = () => {
-    if (isDescending) return;
+    if (isDescending || isQuestOnCooldown) return;
     spaceAudio.playWarp();
     setIsDescending(true);
     triggerBeamVisual('#F5C242', 0.8);
@@ -4111,19 +4146,23 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             );
           })()}
 
-          {/* Кнопка высадки в Этап 2 / возврат на Родную планету (мост со Stage 2 — не ломать!) */}
+          {/* Кнопка высадки в Этап 4 / возврат на Родную планету (Этап 2) с живым КД 5 минут */}
           <button
             type="button"
             data-testid="stage2-landing-btn"
-            disabled={isDescending}
+            disabled={isDescending || isQuestOnCooldown}
             onClick={handleStage2Click}
-            className={`w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-white font-display font-bold text-xs shadow-lg transition-all cursor-pointer disabled:opacity-70 ${
-              planet.isHomeworld
-                ? 'bg-[#2A7B56] hover:bg-[#349468] border-[#78E0A8]'
-                : 'bg-[#E87A30] hover:bg-[#F38C45] border-[#F5C242]'
+            className={`w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border font-display font-bold text-xs shadow-lg transition-all ${
+              isQuestOnCooldown
+                ? 'bg-[#192632]/90 border-[#48BFE3]/30 text-[#9AB6CA] cursor-not-allowed opacity-85'
+                : planet.isHomeworld
+                  ? 'bg-[#2A7B56] hover:bg-[#349468] border-[#78E0A8] text-white cursor-pointer disabled:opacity-70'
+                  : 'bg-[#E87A30] hover:bg-[#F38C45] border-[#F5C242] text-white cursor-pointer disabled:opacity-70'
             }`}
           >
-            {planet.isHomeworld ? (
+            {isQuestOnCooldown ? (
+              <Hourglass className="w-4 h-4 shrink-0 text-[#F5C242]" />
+            ) : planet.isHomeworld ? (
               <Home className="w-4 h-4 shrink-0" />
             ) : (
               <Rocket className="w-4 h-4 shrink-0" />
@@ -4133,9 +4172,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                 ? planet.isHomeworld
                   ? 'Посадка на базу...'
                   : 'Спуск капсулы...'
-                : planet.isHomeworld
-                  ? 'Сесть на родную планету (База / Нанять отряд)'
-                  : 'Высадиться с отрядом'}
+                : isQuestOnCooldown
+                  ? `Повторная высадка через ${formatCountdownMMSS(questCooldownRemainingSec)}`
+                  : planet.isHomeworld
+                    ? 'Сесть на родную планету (База / Нанять отряд)'
+                    : `Высадиться: ${planetTemplateMeta.name} (${planetTemplateMeta.biomeLabel})`}
             </span>
           </button>
         </div>

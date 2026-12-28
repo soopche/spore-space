@@ -15,7 +15,7 @@ import {
   encodeBase64UrlUtf8,
   normalizeShipConfig,
 } from './spaceContract';
-import { generateGalaxy } from './galaxyGenerator';
+import { generateGalaxy, resolvePlanetTemplateId } from './galaxyGenerator';
 import {
   DEFAULT_TEST_DNA_RESERVE,
   INITIAL_SPACE_MONEY,
@@ -450,6 +450,23 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
             ? pl.factionId
             : sysFactionId;
 
+      const resolvedTemplateId =
+        pl.planetTemplateId ||
+        resolvePlanetTemplateId({
+          biome: pl.biome || 'lush',
+          owner: pl.owner || 'wild',
+          factionId: plFactionId,
+          difficulty: pl.difficulty ?? 2,
+          seed: pl.seed ?? 1,
+        });
+      const validCooldownUntil =
+        !pl.isHomeworld &&
+        typeof pl.questCooldownUntil === 'number' &&
+        Number.isFinite(pl.questCooldownUntil) &&
+        pl.questCooldownUntil > 0
+          ? pl.questCooldownUntil
+          : undefined;
+
       return {
         ...pl,
         sizeClass,
@@ -461,6 +478,8 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
         lastCollectAt: typeof pl.lastCollectAt === 'number' ? pl.lastCollectAt : Date.now(),
         miningProgressSec: Math.max(0, Number(pl.miningProgressSec ?? 0)),
         factionId: plFactionId,
+        planetTemplateId: resolvedTemplateId,
+        questCooldownUntil: validCooldownUntil,
       };
     });
 
@@ -743,6 +762,7 @@ export function buildAdventureMission(
     gravity: planet.gravity,
     skyColor: planet.skyColor,
     questType: planet.questType,
+    planetTemplateId: planet.planetTemplateId ?? resolvePlanetTemplateId(planet),
     difficulty: planet.difficulty,
     shipCrewCapacity,
     hero: {

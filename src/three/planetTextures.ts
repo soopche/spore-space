@@ -162,11 +162,15 @@ export function createPlanetCanvasTexture(
     landLowRgb = mixRgb(landLowRgb, [74, 156, 134], denseAtmoFactor * 0.28 * (1 - heatFactor));
   }
 
-  // Уровень моря плавно растёт при появлении атмосферы и пересыхает в вакууме/жаре
-  const seaLevel = Math.max(
-    0.14,
-    Math.min(0.46, 0.35 + atmo * 0.09 - vacuumFactor * 0.09 - heatFactor * 0.06 + lushLiveFactor * 0.03),
-  );
+  const isOceanWorld = planet.biome === 'ocean';
+  // Уровень моря плавно растёт при появлении атмосферы и пересыхает в вакууме/жаре;
+  // для океанического мира ~75% планеты покрыто глубоким сине-бирюзовым океаном с архипелагами островов!
+  const seaLevel = isOceanWorld
+    ? Math.max(0.54, Math.min(0.66, 0.59 + atmo * 0.05 - vacuumFactor * 0.1 - heatFactor * 0.06))
+    : Math.max(
+        0.14,
+        Math.min(0.46, 0.35 + atmo * 0.09 - vacuumFactor * 0.09 - heatFactor * 0.06 + lushLiveFactor * 0.03),
+      );
   // Полярные шапки плавно сползают к экватору при охлаждении и тают при нагреве
   const iceThreshold = Math.max(0.24, Math.min(1.08, 0.86 - coldFactor * 0.56 + heatFactor * 0.25));
 

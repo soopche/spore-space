@@ -8,6 +8,7 @@ import {
   PlanetPOI,
   PlanetSizeClass,
   PlanetSurfaceEntity,
+  PlanetTemplateId,
   StarSystemData,
   computeClimateRing,
   computePlanetTScore,
@@ -115,7 +116,126 @@ export const BIOME_META: Record<PlanetBiome, BiomeMeta> = {
     floraNames: ['Призма-Лоза', 'Кварцевое Древо', 'Аметистовый Лотос'],
     creatureNames: ['Кристальный Страж', 'Призмокрыл', 'Звёздный Краб'],
   },
+  ocean: {
+    id: 'ocean',
+    label: 'Океанический мир',
+    skyColor: '#2596BE',
+    oceanColor: '#0A5E8A',
+    landLow: '#2CC5B8',
+    landHigh: '#43B581',
+    mountainColor: '#3E7A8C',
+    atmosphereColor: '#48D7F5',
+    defaultTemp: 0.08,
+    defaultAtmo: 0.42,
+    floraNames: ['Коралловая Пальма', 'Аква-Лотос', 'Бирюзовый Кельп'],
+    creatureNames: ['Рифовый Скат', 'Аква-Дельфин', 'Панцирный Наутилус'],
+  },
 };
+
+export interface PlanetTemplateMeta {
+  id: PlanetTemplateId;
+  name: string;
+  biomeLabel: string;
+}
+
+/** Все 12 шаблонов планет-испытаний 4-го сайта (https://spore-quests.vercel.app) */
+export const PLANET_TEMPLATE_META: Record<PlanetTemplateId, PlanetTemplateMeta> = {
+  p01_lava_labyrinth: {
+    id: 'p01_lava_labyrinth',
+    name: 'Лавовый Лабиринт',
+    biomeLabel: 'Вулкан',
+  },
+  p02_ice_boss_arena: {
+    id: 'p02_ice_boss_arena',
+    name: 'Ледяная Арена',
+    biomeLabel: 'Лёд',
+  },
+  p03_crystal_ruins_puzzle: {
+    id: 'p03_crystal_ruins_puzzle',
+    name: 'Кристальные Руины',
+    biomeLabel: 'Кристалл',
+  },
+  p04_toxic_fortress: {
+    id: 'p04_toxic_fortress',
+    name: 'Токсичная Крепость',
+    biomeLabel: 'Токсик',
+  },
+  p05_desert_safari: {
+    id: 'p05_desert_safari',
+    name: 'Пустынное Сафари',
+    biomeLabel: 'Пустыня',
+  },
+  p06_sky_islands_wings: {
+    id: 'p06_sky_islands_wings',
+    name: 'Небесные Острова',
+    biomeLabel: 'Биосфера',
+  },
+  p07_abyss_reef: {
+    id: 'p07_abyss_reef',
+    name: 'Бездна Кораллов',
+    biomeLabel: 'Океан',
+  },
+  p08_magma_caldera: {
+    id: 'p08_magma_caldera',
+    name: 'Кипящая Кальдера',
+    biomeLabel: 'Вулкан',
+  },
+  p09_sunken_citadel: {
+    id: 'p09_sunken_citadel',
+    name: 'Цитадель Потопа',
+    biomeLabel: 'Океан',
+  },
+  p10_shadow_catacombs: {
+    id: 'p10_shadow_catacombs',
+    name: 'Катакомбы Тьмы',
+    biomeLabel: 'Тьма',
+  },
+  p11_aether_spires: {
+    id: 'p11_aether_spires',
+    name: 'Шпили Урагана',
+    biomeLabel: 'Эфир',
+  },
+  p12_twin_colosseum: {
+    id: 'p12_twin_colosseum',
+    name: 'Колизей Близнецов',
+    biomeLabel: 'Арена',
+  },
+};
+
+/**
+ * Детерминированная привязка чужой планеты к одному из 12 шаблонов 4-го сайта
+ * по её биому, заселённости врагами, сложности и seed.
+ */
+export function resolvePlanetTemplateId(
+  planet: Pick<PlanetData, 'biome' | 'owner' | 'factionId' | 'difficulty' | 'seed'>,
+): PlanetTemplateId {
+  const seedHash = Math.abs(Math.floor(planet.seed || 1));
+  const isEnemyPopulated =
+    planet.owner === 'hostile' || (Boolean(planet.factionId) && planet.owner !== 'wild' && planet.owner !== 'player');
+  const diff = Math.max(1, Math.min(5, Math.floor(planet.difficulty || 1)));
+
+  switch (planet.biome) {
+    case 'ocean':
+      return isEnemyPopulated ? 'p09_sunken_citadel' : 'p07_abyss_reef';
+    case 'volcanic':
+      return diff >= 3 || seedHash % 2 === 0 ? 'p08_magma_caldera' : 'p01_lava_labyrinth';
+    case 'ice':
+      return 'p02_ice_boss_arena';
+    case 'crystal': {
+      const slot = seedHash % 3;
+      if (slot === 0) return 'p03_crystal_ruins_puzzle';
+      if (slot === 1) return 'p10_shadow_catacombs';
+      return 'p11_aether_spires';
+    }
+    case 'toxic':
+      return diff >= 3 && seedHash % 2 === 1 ? 'p10_shadow_catacombs' : 'p04_toxic_fortress';
+    case 'desert':
+      return diff >= 4 ? 'p12_twin_colosseum' : 'p05_desert_safari';
+    case 'lush':
+    default:
+      return diff >= 4 && seedHash % 2 === 1 ? 'p12_twin_colosseum' : 'p06_sky_islands_wings';
+  }
+}
 
 export const QUEST_META: Record<
   AdventureQuestType,
@@ -720,9 +840,14 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
       const pRng = mulberry32(pSeed);
       const isHomeworld = isHome && p === 0;
 
+      const oceanRoll = pRng();
       const biome: PlanetBiome = isHomeworld
         ? 'lush'
-        : BIOMES[(i * 2 + p + Math.floor(pRng() * 3)) % BIOMES.length];
+        : isHome && p === 2
+          ? 'ocean'
+          : oceanRoll < 0.21
+            ? 'ocean'
+            : BIOMES[(i * 2 + p + Math.floor(pRng() * 3)) % BIOMES.length];
       const meta = BIOME_META[biome];
 
       const { sizeClass, flightRadius, mapRadius } = isHome && p === 1
@@ -786,6 +911,13 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
 
       const climateRing = isHomeworld ? 3 : computeClimateRing(temperature, atmosphere);
       const nativeSlots = isHomeworld ? 2 : tScore >= 2 ? 1 : 0;
+      const planetTemplateId = resolvePlanetTemplateId({
+        biome,
+        owner: planetOwner,
+        factionId: planetFactionId,
+        difficulty,
+        seed: pSeed,
+      });
 
       planets.push({
         id: planetId,
@@ -823,6 +955,7 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         scanned: isHomeworld,
         conquered: isHomeworld,
         isHomeworld,
+        planetTemplateId,
         pois,
         surfaceEntities: generateSurfaceEntities(
           planetId,

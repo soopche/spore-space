@@ -1121,6 +1121,36 @@ export function buildBiomeFloraMesh(
     return g;
   }
 
+  if (biome === 'ocean') {
+    const coralMat = getMat(`flora-coral-${foliageHex}`, () =>
+      new THREE.MeshStandardMaterial({
+        color: new THREE.Color(foliageHex),
+        emissive: '#14849C',
+        emissiveIntensity: 0.35,
+        roughness: 0.45,
+      }),
+    );
+    const stem = new THREE.Mesh(
+      getGeo('flora-coral-stem', () => new THREE.CylinderGeometry(0.11, 0.2, 0.72, 7)),
+      coralMat,
+    );
+    stem.position.y = 0.36;
+    const branchL = new THREE.Mesh(
+      getGeo('flora-coral-branch', () => new THREE.CapsuleGeometry(0.1, 0.44, 4, 7)),
+      coralMat,
+    );
+    branchL.position.set(-0.22, 0.66, 0.06);
+    branchL.rotation.z = 0.55;
+    const branchR = new THREE.Mesh(
+      getGeo('flora-coral-branch', () => new THREE.CapsuleGeometry(0.1, 0.44, 4, 7)),
+      coralMat,
+    );
+    branchR.position.set(0.24, 0.72, -0.05);
+    branchR.rotation.z = -0.48;
+    g.add(stem, branchL, branchR);
+    return g;
+  }
+
   if (biome === 'desert' || biome === 'volcanic') {
     const cactus = new THREE.Mesh(
       getGeo('flora-cactus', () => new THREE.CapsuleGeometry(0.16, 0.78, 5, 8)),
