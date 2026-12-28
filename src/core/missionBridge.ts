@@ -36,11 +36,18 @@ import {
   syncGalaxyOwnersWithRelations,
 } from './spaceFactions';
 
-const envObj = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-
-export const STAGE2_URL = (
-  envObj?.VITE_STAGE2_URL || 'https://spore-man.vercel.app'
+export const STAGE2_HOME_URL = (
+  ((import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_STAGE2_URL) ||
+  'https://spore-man.vercel.app'
 ).replace(/\/+$/, '');
+
+export const STAGE4_QUESTS_URL = (
+  ((import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_STAGE4_URL) ||
+  'https://spore-quests.vercel.app'
+).replace(/\/+$/, '');
+
+/** Алиас обратной совместимости для Родной планеты (Этап 2) */
+export const STAGE2_URL = STAGE2_HOME_URL;
 
 export const SPACE_SAVE_KEY = 'evo_space_save_v1';
 
@@ -381,7 +388,7 @@ export function createDefaultTestSave(): SpaceSaveState {
     room: null,
     isHost: false,
     playerName: 'Капитан',
-    fromUrl: STAGE2_URL,
+    fromUrl: STAGE2_HOME_URL,
     shipConfig,
     shipHullHp: shipStats.shield,
     shipShield: shipStats.shield,
@@ -499,7 +506,8 @@ export function buildStage2MissionUrl(
   originUrl: string,
 ): string {
   const encoded = encodeBase64UrlUtf8(mission);
-  return `${STAGE2_URL}/?from=${encodeURIComponent(originUrl)}#mission=${encoded}`;
+  const targetBaseUrl = mission.mode === 'home_visit' ? STAGE2_HOME_URL : STAGE4_QUESTS_URL;
+  return `${targetBaseUrl}/?from=${encodeURIComponent(originUrl)}#mission=${encoded}`;
 }
 
 export function createMockVictoryResult(

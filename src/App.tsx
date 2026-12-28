@@ -51,7 +51,7 @@ import {
 } from './core/spaceFactions';
 import type { EnemyShipClass } from './core/planetCombat';
 import {
-  STAGE2_URL,
+  STAGE2_HOME_URL,
   buildAdventureMission,
   buildHomeVisitMission,
   buildStage2MissionUrl,
@@ -1187,7 +1187,7 @@ export default function App() {
     saveSpaceSave(savedState);
 
     const origin = window.location.origin;
-    const returnUrl = `${origin}${window.location.pathname}`;
+    const returnUrl = origin;
     const mission = currentPlanet.isHomeworld
       ? buildHomeVisitMission(savedState, currentPlanet, returnUrl)
       : buildAdventureMission(savedState, currentPlanet, returnUrl);
@@ -1425,7 +1425,7 @@ export default function App() {
 
               <div className="pointer-events-auto flex items-center gap-4 text-xs text-[#9AB6CA]">
                 <a
-                  href={STAGE2_URL}
+                  href={STAGE2_HOME_URL}
                   className="inline-flex items-center gap-1.5 hover:text-[#48BFE3] transition-colors font-medium"
                 >
                   <span>← Родная планета (Этап 2)</span>

@@ -65,7 +65,8 @@ import {
   tickPlayerVitalsRegen,
 } from './planetCombat';
 import {
-  STAGE2_URL,
+  STAGE2_HOME_URL,
+  STAGE4_QUESTS_URL,
   buildAdventureMission,
   buildHomeVisitMission,
   buildStage2MissionUrl,
@@ -359,41 +360,48 @@ test('Spherical flight physics moves strictly along nose direction across poles 
   assert.ok(Number.isFinite(coords.lat) && Number.isFinite(coords.lon));
 });
 
-test('Mission bridge builds valid Stage 2 launch URL with encoded mission payload', () => {
+test('Mission bridge routes alien adventure missions to STAGE4_QUESTS_URL with origin returnUrl', () => {
   const save = createDefaultTestSave();
   const planet = save.galaxy[2].planets[0];
-  const mission = buildAdventureMission(save, planet, 'https://example.app');
-  const url = buildStage2MissionUrl(mission, 'https://example.app');
+  const origin = 'https://spore-space.vercel.app';
+  const mission = buildAdventureMission(save, planet, origin);
+  const url = buildStage2MissionUrl(mission, origin);
 
-  assert.ok(url.startsWith(`${STAGE2_URL}/?from=https%3A%2F%2Fexample.app#mission=`));
+  assert.equal(STAGE4_QUESTS_URL, 'https://spore-quests.vercel.app');
+  assert.ok(url.startsWith(`${STAGE4_QUESTS_URL}/?from=${encodeURIComponent(origin)}#mission=`));
   const encodedPart = url.split('#mission=')[1];
   const decoded = decodeBase64UrlUtf8<typeof mission>(encodedPart);
   assert.equal(decoded.mode, 'adventure');
+  assert.equal(decoded.returnUrl, origin);
   assert.equal(decoded.planetId, planet.id);
   assert.equal(decoded.hero.species, save.species);
   assert.equal(decoded.hero.heroLevel, 15);
 });
 
-test('Homeworld landing builds mode=home_visit ticket with surviving squad and accumulated DNA bonus', () => {
+test('Homeworld landing routes mode=home_visit to STAGE2_HOME_URL with surviving squad, DNA bonus, and origin returnUrl', () => {
   const save = createDefaultTestSave();
   save.stage2DnaReserve = 2450;
   save.dnaPoints = 2450;
   const homeworld = save.galaxy[0].planets[0];
   assert.equal(homeworld.isHomeworld, true);
 
-  const mission = buildHomeVisitMission(save, homeworld, 'https://space.example.app/');
-  const autoMission = buildAdventureMission(save, homeworld, 'https://space.example.app/');
+  const origin = 'https://spore-space.vercel.app';
+  const mission = buildHomeVisitMission(save, homeworld, origin);
+  const autoMission = buildAdventureMission(save, homeworld, origin);
   assert.equal(mission.mode, 'home_visit');
   assert.equal(autoMission.mode, 'home_visit');
-  assert.equal(mission.returnUrl, 'https://space.example.app/');
+  assert.equal(mission.returnUrl, origin);
   assert.equal(mission.dnaBonus, 2450);
   assert.equal(mission.dnaPoints, 2450);
   assert.equal(mission.squad.length, save.squad.length);
   assert.ok(mission.missionInstanceId.startsWith('home_'));
 
-  const url = buildStage2MissionUrl(mission, 'https://space.example.app');
+  const url = buildStage2MissionUrl(mission, origin);
+  assert.equal(STAGE2_HOME_URL, 'https://spore-man.vercel.app');
+  assert.ok(url.startsWith(`${STAGE2_HOME_URL}/?from=${encodeURIComponent(origin)}#mission=`));
   const decoded = decodeBase64UrlUtf8<typeof mission>(url.split('#mission=')[1]);
   assert.equal(decoded.mode, 'home_visit');
+  assert.equal(decoded.returnUrl, origin);
   assert.equal(decoded.dnaBonus, 2450);
   assert.equal(decoded.squad.length, save.squad.length);
 });
