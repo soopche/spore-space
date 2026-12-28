@@ -55,6 +55,7 @@ import {
   getLaserSpec,
   getMissileSpec,
   getNextResourceCountdownSec,
+  getShipCrewCapacity,
   getThermoGunSpec,
 } from '../core/spaceEconomy';
 import {
@@ -138,6 +139,7 @@ interface PlanetFlightSceneProps {
   cargo: CargoItem[];
   inventory: SpaceInventory;
   tech: ShipTechLevels;
+  squadCount: number;
   factionRelations: FactionRelationsMap;
   hudVisibility: HudVisibilityMode;
   onUpdatePlanet: (updater: (prev: PlanetData) => PlanetData) => void;
@@ -260,6 +262,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   cargo,
   inventory,
   tech,
+  squadCount,
   factionRelations,
   hudVisibility,
   onUpdatePlanet,
@@ -4075,6 +4078,38 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               <span>[T] Связь: {raceDef.shortName}</span>
             </button>
           )}
+
+          {/* Компактная сводка десанта перед высадкой */}
+          {(() => {
+            const crewCap = getShipCrewCapacity(tech.crewBayLevel ?? 1);
+            const aliveReady = Math.min(squadCount, crewCap);
+            const hasFreeSeats = aliveReady < crewCap;
+            return (
+              <div
+                data-testid="flight-crew-readout"
+                className="w-full rounded-xl hud-panel px-2.5 py-1.5 space-y-0.5 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-[#B8D3E6] font-semibold">
+                    <Users className="w-3.5 h-3.5 text-[#54B878] shrink-0" />
+                    <span>Десант:</span>
+                  </span>
+                  <span
+                    className={`hud-num font-extrabold ${
+                      hasFreeSeats ? 'text-[#F5C242]' : 'text-[#54B878]'
+                    }`}
+                  >
+                    {aliveReady}/{crewCap}
+                  </span>
+                </div>
+                {hasFreeSeats && (
+                  <div className="text-[10px] text-[#F5C242] leading-snug">
+                    Слетайте на родную планету, чтобы добрать бойцов
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Кнопка высадки в Этап 2 / возврат на Родную планету (мост со Stage 2 — не ломать!) */}
           <button

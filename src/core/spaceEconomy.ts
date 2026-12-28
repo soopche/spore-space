@@ -51,6 +51,7 @@ export interface ShipTechLevels {
   missileLevel: number; // 1..4
   thermoGunLevel: number; // 0..4 (0 = не куплена!)
   atmoGunLevel: number; // 0..4 (0 = не куплена!)
+  crewBayLevel: number; // 1..4 (3 / 4 / 5 / 6 бойцов в отряде)
 }
 
 export const RESOURCE_TYPES: ResourceType[] = ['red', 'blue', 'green', 'purple'];
@@ -154,6 +155,7 @@ export function createStarterTech(): ShipTechLevels {
     missileLevel: 1,
     thermoGunLevel: 0,
     atmoGunLevel: 0,
+    crewBayLevel: 1,
   };
 }
 
@@ -166,6 +168,7 @@ export function normalizeTech(raw: Partial<ShipTechLevels> | undefined): ShipTec
     missileLevel: Math.max(1, Math.min(4, Math.floor(Number(raw.missileLevel ?? 1)))),
     thermoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.thermoGunLevel ?? 0)))),
     atmoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.atmoGunLevel ?? 0)))),
+    crewBayLevel: Math.max(1, Math.min(4, Math.floor(Number(raw.crewBayLevel ?? 1)))),
   };
 }
 
@@ -507,6 +510,59 @@ export function getFuelTankSpec(level: number): FuelTankLevelSpec {
 
 export function getFuelTankCapacity(level: number): number {
   return getFuelTankSpec(level).capacity;
+}
+
+// ============================================================================
+// ДЕСАНТНЫЙ ОТСЕК КОРАБЛЯ (Ур. 1..4 -> 3 / 4 / 5 / 6 бойцов в отряде)
+// ============================================================================
+
+export function getShipCrewCapacity(level = 1): number {
+  const lvl = Math.floor(Number(level || 1));
+  return Math.min(6, Math.max(3, 2 + lvl));
+}
+
+export interface CrewBayLevelSpec {
+  level: number;
+  name: string;
+  capacity: number; // 3 / 4 / 5 / 6
+  desc: string;
+  upgradeCost: EconomyCost | null;
+}
+
+export const CREW_BAY_LEVELS: Record<number, CrewBayLevelSpec> = {
+  1: {
+    level: 1,
+    name: 'Десантный отсек МК-I',
+    capacity: 3,
+    desc: 'Базовые бортовые капсулы — вмещает 3 бойца для высадки на планеты',
+    upgradeCost: null,
+  },
+  2: {
+    level: 2,
+    name: 'Десантный отсек МК-II',
+    capacity: 4,
+    desc: 'Расширенные боковые шлюзы — до 4 бойцов в отряде высадки',
+    upgradeCost: { money: 800, resources: { red: 2, blue: 2, green: 3, purple: 1 } },
+  },
+  3: {
+    level: 3,
+    name: 'Десантный отсек МК-III',
+    capacity: 5,
+    desc: 'Сдвоенные десантные капсулы — до 5 бойцов в отряде высадки',
+    upgradeCost: { money: 1750, resources: { red: 4, blue: 4, green: 5, purple: 2 } },
+  },
+  4: {
+    level: 4,
+    name: 'Десантный отсек «Легион» МК-IV',
+    capacity: 6,
+    desc: 'Бронированный штурмовой ангар — максимум 6 бойцов в десанте',
+    upgradeCost: { money: 3200, resources: { red: 7, blue: 7, green: 8, purple: 5 } },
+  },
+};
+
+export function getCrewBaySpec(level: number): CrewBayLevelSpec {
+  const clamped = Math.max(1, Math.min(4, Math.floor(level || 1)));
+  return CREW_BAY_LEVELS[clamped];
 }
 
 /** Стоимость полной дозаправки на орбите нейтрала, союзника или своей колонии */

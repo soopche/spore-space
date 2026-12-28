@@ -33,6 +33,7 @@ import {
   syncGalaxyOwnersWithRelations,
 } from './spaceFactions';
 import {
+  CREW_BAY_LEVELS,
   DNA_PER_MONEY,
   INITIAL_SPACE_MONEY,
   MISSILE_LEVELS,
@@ -42,6 +43,7 @@ import {
   getEcosystemMiningBonusSec,
   getFuelTankCapacity,
   getRefuelCost,
+  getShipCrewCapacity,
   getShipModuleUnlockCost,
   harvestPlanetStorage,
   spendCost,
@@ -746,6 +748,8 @@ test('Legacy evo_space_save_v1 without new patch fields migrates cleanly without
   assert.equal(migrated!.tech.missileLevel, 1);
   assert.equal(migrated!.tech.thermoGunLevel, 0);
   assert.equal(migrated!.tech.atmoGunLevel, 0);
+  assert.equal(migrated!.tech.crewBayLevel, 1);
+  assert.equal(migrated!.shipConfig.crewBayLevel, 1);
   assert.equal(migrated!.inventory.missilesCount, 5);
   assert.equal(migrated!.factionRelations.zark, 'war');
   assert.ok(migrated!.galaxy[0].planets[0].flightRadius >= 20);
@@ -971,4 +975,113 @@ test('Biosphere boosts terraforming T-score, missiles hit harder & stun 1s, neut
   assert.ok(largeAnimalFound, 'should spawn noticeably larger animals (e.g. mammoth/large deer)');
   assert.ok(wildTowerCount >= 4, 'wild planets should have abandoned guard towers');
   assert.ok(eliteWildTowerCount >= 1, 'galaxy should include at least one elite multi-shot guard tower');
+});
+
+test('Crew Bay progression (3->4->5->6), Stage 2 mission bridge shipCrewCapacity, and strict defeat safeguard', () => {
+  // 1. Формула вместимости отряда: 1->3, 2->4, 3->5, 4->6 (с безопасными границами)
+  assert.equal(getShipCrewCapacity(0), 3);
+  assert.equal(getShipCrewCapacity(1), 3);
+  assert.equal(getShipCrewCapacity(2), 4);
+  assert.equal(getShipCrewCapacity(3), 5);
+  assert.equal(getShipCrewCapacity(4), 6);
+  assert.equal(getShipCrewCapacity(9), 6);
+
+  // Цены уровней 2..4 требуют Деньги и все 4 ресурса и строго растут
+  for (const lvl of [2, 3, 4]) {
+    const spec = CREW_BAY_LEVELS[lvl];
+    assert.ok(spec.upgradeCost, `crew bay Lv.${lvl} must have upgradeCost`);
+    assert.ok(spec.upgradeCost!.money > 0);
+    assert.ok((spec.upgradeCost!.resources.red ?? 0) > 0);
+    assert.ok((spec.upgradeCost!.resources.blue ?? 0) > 0);
+    assert.ok((spec.upgradeCost!.resources.green ?? 0) > 0);
+    assert.ok((spec.upgradeCost!.resources.purple ?? 0) > 0);
+  }
+  assert.ok(CREW_BAY_LEVELS[3].upgradeCost!.money > CREW_BAY_LEVELS[2].upgradeCost!.money);
+  assert.ok(CREW_BAY_LEVELS[4].upgradeCost!.money > CREW_BAY_LEVELS[3].upgradeCost!.money);
+
+  // 2. Передача shipCrewCapacity в #mission= при home_visit и обрезка отряда при adventure
+  const save = createDefaultTestSave();
+  // Имитируем старое сохранение, где в отряде 6 бойцов, а отсек ещё Ур.1 (лимит 3)
+  save.squad = [
+    { id: 'c1', name: 'Капитан', role: 'infantry', level: 20, maxHp: 2000, isCommander: true },
+    { id: 'u2', name: 'Боец 2', role: 'infantry', level: 10, maxHp: 700 },
+    { id: 'u3', name: 'Боец 3', role: 'flier', level: 9, maxHp: 400 },
+    { id: 'u4', name: 'Боец 4', role: 'archer', level: 9, maxHp: 450 },
+    { id: 'u5', name: 'Боец 5', role: 'guardian', level: 9, maxHp: 800 },
+    { id: 'u6', name: 'Боец 6', role: 'gatherer', level: 8, maxHp: 500 },
+  ];
+  save.tech.crewBayLevel = 1;
+  save.shipConfig.crewBayLevel = 1;
+
+  const homeworld = save.galaxy[0].planets[0];
+  const questPlanet = save.galaxy[2].planets[0];
+
+  const homeMission = buildHomeVisitMission(save, homeworld, 'https://space.app/');
+  assert.equal(homeMission.mode, 'home_visit');
+  assert.equal(homeMission.shipCrewCapacity, 3);
+
+  const advMissionLv1 = buildAdventureMission(save, questPlanet, 'https://space.app/');
+  assert.equal(advMissionLv1.mode, 'adventure');
+  assert.equal(advMissionLv1.shipCrewCapacity, 3);
+  assert.equal(advMissionLv1.squad.length, 3, 'adventure mission must trim squad strictly to shipCrewCapacity (3)');
+
+  // После прокачки отсека до Ур.3 (лимит 5)
+  save.tech.crewBayLevel = 3;
+  save.shipConfig.crewBayLevel = 3;
+  const homeMissionLv3 = buildHomeVisitMission(save, homeworld, 'https://space.app/');
+  assert.equal(homeMissionLv3.shipCrewCapacity, 5);
+  const advMissionLv3 = buildAdventureMission(save, questPlanet, 'https://space.app/');
+  assert.equal(advMissionLv3.shipCrewCapacity, 5);
+  assert.equal(advMissionLv3.squad.length, 5);
+
+  // Возврат home_resupply также обрезает пришедший отряд не выше shipCrewCapacity (5)
+  const resupplyOver = applyAdventureResultToSave(save, {
+    missionInstanceId: 'home_cap_check_001',
+    planetId: homeworld.id,
+    status: 'home_resupply',
+    xpGained: 0,
+    dnaLoot: 0,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: save.squad, // 6 бойцов
+  });
+  assert.equal(resupplyOver.applied, true);
+  assert.equal(resupplyOver.nextSave.squad.length, 5, 'home_resupply must cap squad to shipCrewCapacity');
+
+  // 3. СТРАХОВКА ПРИ ПОРАЖЕНИИ (status === 'defeat'):
+  // Начисляется ТОЛЬКО xpGained и обновляется squadSurvivors; деньги, ДНК, реликвии, существа и захват полностью игнорируются!
+  const beforeDefeat = resupplyOver.nextSave;
+  const targetPlanet = beforeDefeat.galaxy[2].planets[0];
+  const galaxyBefore = JSON.stringify(beforeDefeat.galaxy);
+  const defeatRes: AdventureToSpaceResult = {
+    missionInstanceId: 'mis_defeat_safeguard_001',
+    planetId: targetPlanet.id,
+    status: 'defeat',
+    xpGained: 275,
+    dnaLoot: 999,
+    creditsLoot: 5000,
+    relics: ['Поддельная Реликвия'],
+    capturedCreatures: ['Запрещённый Тролль'],
+    planetConquered: true,
+    squadSurvivors: [beforeDefeat.squad[0], beforeDefeat.squad[1]],
+  };
+
+  const afterDefeat = applyAdventureResultToSave(beforeDefeat, defeatRes);
+  assert.equal(afterDefeat.applied, true);
+  // Опыт начислен, отряд обновлён до выживших
+  assert.equal(afterDefeat.nextSave.heroXp, (beforeDefeat.heroXp + 275) % 1000);
+  assert.equal(afterDefeat.nextSave.squad.length, 2);
+  // Деньги, ДНК, реликвии, трюм, уровень корабля и статус захвата планет не изменились (0 ресурсов!)
+  assert.equal(afterDefeat.nextSave.money, beforeDefeat.money);
+  assert.equal(afterDefeat.nextSave.credits, beforeDefeat.credits);
+  assert.equal(afterDefeat.nextSave.stage2DnaReserve, beforeDefeat.stage2DnaReserve);
+  assert.equal(afterDefeat.nextSave.dnaPoints, beforeDefeat.dnaPoints);
+  assert.deepEqual(afterDefeat.nextSave.relics, beforeDefeat.relics);
+  assert.deepEqual(afterDefeat.nextSave.cargo, beforeDefeat.cargo);
+  assert.equal(afterDefeat.nextSave.shipXp, beforeDefeat.shipXp);
+  assert.equal(afterDefeat.nextSave.shipBuildBonusPoints, beforeDefeat.shipBuildBonusPoints);
+  assert.equal(JSON.stringify(afterDefeat.nextSave.galaxy), galaxyBefore);
+  assert.equal(afterDefeat.nextSave.galaxy[2].planets[0].conquered, targetPlanet.conquered);
 });

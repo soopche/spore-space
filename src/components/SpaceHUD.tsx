@@ -21,6 +21,7 @@ import {
   Minimize2,
   Eye,
   EyeOff,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   AdventureToSpaceResult,
@@ -31,7 +32,12 @@ import {
   getDietLabel,
   getSquadRoleLabel,
 } from '../core/spaceContract';
-import { DNA_PER_MONEY, RESOURCE_META, RESOURCE_TYPES } from '../core/spaceEconomy';
+import {
+  DNA_PER_MONEY,
+  RESOURCE_META,
+  RESOURCE_TYPES,
+  getShipCrewCapacity,
+} from '../core/spaceEconomy';
 import { spaceAudio } from '../core/audioEngine';
 
 export type HudVisibilityMode = 'full' | 'minimal' | 'clean';
@@ -99,6 +105,8 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
   const [muted, setMuted] = useState(spaceAudio.isMuted());
 
   const captainBonuses = computeCaptainBonuses(save.stats);
+  const crewCapacity = getShipCrewCapacity(save.tech?.crewBayLevel ?? 1);
+  const aliveReadySquad = Math.min(save.squad.length, crewCapacity);
 
   const toggleMute = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
@@ -510,7 +518,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
             <div className="grid grid-cols-3 gap-2 px-5 pt-3.5">
               {(
                 [
-                  { id: 'squad', label: `Отряд (${save.squad.length}/${shipStats.maxSquadSize})` },
+                  { id: 'squad', label: `Отряд (${aliveReadySquad}/${crewCapacity})` },
                   { id: 'cargo', label: `Трюм и Реликвии (${save.relics.length})` },
                   { id: 'captain', label: 'Капитан и Бонусы' },
                 ] as const
@@ -533,6 +541,32 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
             <div className="flex-1 overflow-y-auto p-5 space-y-3">
               {squadTab === 'squad' && (
                 <>
+                  <div className="rounded-xl bg-[#11202D] border border-[#54B878]/40 px-3.5 py-2.5 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-display font-bold text-[#EAF4FA]">
+                        Десантный отсек Ур.{save.tech?.crewBayLevel ?? 1}/4 · Десант:{' '}
+                        <span className="hud-num text-[#54B878]">
+                          {aliveReadySquad}/{crewCapacity}
+                        </span>
+                      </div>
+                      {aliveReadySquad < crewCapacity ? (
+                        <div className="text-[11px] text-[#F5C242] mt-0.5">
+                          Слетайте на родную планету, чтобы добрать бойцов
+                        </div>
+                      ) : save.squad.length > crewCapacity ? (
+                        <div className="text-[11px] text-[#F5C242] mt-0.5">
+                          На высадку пойдут первые {crewCapacity} бойца — улучшите отсек в Редакторе корабля
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[#8DAAC0] mt-0.5">
+                          Отряд полностью укомплектован для наземной высадки
+                        </div>
+                      )}
+                    </div>
+                    <span className="hud-num text-xs font-extrabold text-[#54B878] shrink-0">
+                      {crewCapacity}/6 мест
+                    </span>
+                  </div>
                   {save.squad.map((unit) => (
                     <div
                       key={unit.id}
@@ -696,9 +730,9 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                       </div>
                     </div>
                     <div className="bg-[#12202C] rounded-xl p-3 border border-[#48BFE3]/20">
-                      <div className="text-[#8DAAC0]">Лидерство ({save.stats.leadership})</div>
+                      <div className="text-[#8DAAC0]">Десантный отсек (Ур.{save.tech?.crewBayLevel ?? 1}/4)</div>
                       <div className="font-display font-bold text-[#E87A30] mt-0.5">
-                        Десант до {captainBonuses.maxSquadSize} бойцов
+                        Десант: {aliveReadySquad}/{crewCapacity} бойцов
                       </div>
                     </div>
                   </div>
@@ -710,88 +744,129 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
       )}
 
       {/* МОДАЛКА ИТОГОВ ВЫСАДКИ */}
-      {missionResult && (
-        <div
-          className="fixed inset-0 z-50 bg-[#050C12]/80 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Итоги наземной миссии"
-        >
-          <div className="hud-panel-solid rounded-2xl w-full max-w-md p-6 space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-[#1D4B43] border border-[#54B878] flex items-center justify-center">
-                <Trophy className="w-6 h-6 text-[#F5C242]" />
-              </div>
-              <div>
-                <div className="text-xs font-semibold text-[#54B878] uppercase tracking-wide">
-                  {missionResult.result.status === 'victory'
-                    ? 'Победа в наземной миссии!'
-                    : missionResult.result.status === 'evacuated'
-                      ? 'Эвакуация завершена'
-                      : 'Отступление на орбиту'}
-                </div>
-                <h2 className="font-display font-bold text-xl text-[#EAF4FA]">
-                  {missionResult.planetName}
-                </h2>
-              </div>
-            </div>
+      {missionResult && (() => {
+        const isDefeat = missionResult.result.status === 'defeat';
+        const safeXp = Math.max(0, Math.round(missionResult.result.xpGained || 0));
+        const shownCredits = isDefeat ? 0 : Math.max(0, Math.round(missionResult.result.creditsLoot || 0));
+        const shownDna = isDefeat ? 0 : Math.max(0, Math.round(missionResult.result.dnaLoot || 0));
+        const shownConquered = isDefeat ? false : Boolean(missionResult.result.planetConquered);
+        const shownRelics = isDefeat ? [] : missionResult.result.relics;
+        const shownCreatures = isDefeat ? [] : missionResult.result.capturedCreatures;
 
-            {missionResult.result.planetConquered && (
-              <div className="rounded-xl bg-[#193B2F] border border-[#54B878]/60 px-3.5 py-2.5 text-xs font-semibold text-[#89F0B0] flex items-center gap-2">
-                <Sparkles className="w-4 h-4 shrink-0" />
-                <span>Планета покорена и присоединена к вашей космической империи!</span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="bg-[#111E2A] rounded-xl p-2.5">
-                <div className="text-[11px] text-[#8DAAC0]">Деньги</div>
-                <div className="hud-num font-extrabold text-base text-[#F5C242]">
-                  +{missionResult.result.creditsLoot}
+        return (
+          <div
+            data-testid="mission-result-modal"
+            className="fixed inset-0 z-50 bg-[#050C12]/80 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Итоги наземной миссии"
+          >
+            <div className="hud-panel-solid rounded-2xl w-full max-w-md p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div
+                  className={`w-11 h-11 rounded-2xl border flex items-center justify-center ${
+                    isDefeat
+                      ? 'bg-[#3A1C20] border-[#F05D5E]'
+                      : 'bg-[#1D4B43] border-[#54B878]'
+                  }`}
+                >
+                  {isDefeat ? (
+                    <AlertTriangle className="w-6 h-6 text-[#FF8D8E]" />
+                  ) : (
+                    <Trophy className="w-6 h-6 text-[#F5C242]" />
+                  )}
                 </div>
-              </div>
-              <div className="bg-[#111E2A] rounded-xl p-2.5">
-                <div className="text-[11px] text-[#8DAAC0]">Опыт</div>
-                <div className="hud-num font-extrabold text-base text-[#48BFE3]">
-                  +{missionResult.result.xpGained}
-                </div>
-              </div>
-              <div className="bg-[#111E2A] rounded-xl p-2.5">
-                <div className="text-[11px] text-[#8DAAC0]">ДНК (запас)</div>
-                <div className="hud-num font-extrabold text-base text-[#54B878]">
-                  +{missionResult.result.dnaLoot}
-                </div>
-              </div>
-            </div>
-
-            {(missionResult.result.relics.length > 0 ||
-              missionResult.result.capturedCreatures.length > 0) && (
-              <div className="text-xs text-[#A8C2D6] space-y-1 bg-[#111E2A] rounded-xl p-3">
-                {missionResult.result.relics.length > 0 && (
-                  <div>
-                    <span className="text-[#F5C242] font-semibold">Реликвии: </span>
-                    {missionResult.result.relics.join(', ')}
+                <div>
+                  <div
+                    className={`text-xs font-semibold uppercase tracking-wide ${
+                      isDefeat ? 'text-[#FF8D8E]' : 'text-[#54B878]'
+                    }`}
+                  >
+                    {missionResult.result.status === 'victory'
+                      ? 'Победа в наземной миссии!'
+                      : missionResult.result.status === 'evacuated'
+                        ? 'Эвакуация завершена'
+                        : 'Поражение на планете'}
                   </div>
-                )}
-                {missionResult.result.capturedCreatures.length > 0 && (
-                  <div>
-                    <span className="text-[#54B878] font-semibold">В трюме: </span>
-                    {missionResult.result.capturedCreatures.join(', ')}
-                  </div>
-                )}
+                  <h2 className="font-display font-bold text-xl text-[#EAF4FA]">
+                    {missionResult.planetName}
+                  </h2>
+                </div>
               </div>
-            )}
 
-            <button
-              type="button"
-              onClick={onCloseMissionResult}
-              className="w-full py-2.5 rounded-xl bg-[#E87A30] hover:bg-[#F38C45] border border-[#F5C242] text-white font-display font-bold text-sm cursor-pointer"
-            >
-              Продолжить на орбите
-            </button>
+              {isDefeat && (
+                <div
+                  data-testid="defeat-safeguard-banner"
+                  className="rounded-xl bg-[#2E191B] border border-[#F05D5E]/60 px-3.5 py-2.5 text-xs font-semibold text-[#FFB4B5] leading-snug"
+                >
+                  Поражение на планете: ресурсы не получены, начислен только опыт (+{safeXp} XP)
+                </div>
+              )}
+
+              {shownConquered && (
+                <div className="rounded-xl bg-[#193B2F] border border-[#54B878]/60 px-3.5 py-2.5 text-xs font-semibold text-[#89F0B0] flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Планета покорена и присоединена к вашей космической империи!</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="bg-[#111E2A] rounded-xl p-2.5">
+                  <div className="text-[11px] text-[#8DAAC0]">Деньги</div>
+                  <div
+                    className={`hud-num font-extrabold text-base ${
+                      isDefeat ? 'text-[#7D97AB]' : 'text-[#F5C242]'
+                    }`}
+                  >
+                    +{shownCredits}
+                  </div>
+                </div>
+                <div className="bg-[#111E2A] rounded-xl p-2.5">
+                  <div className="text-[11px] text-[#8DAAC0]">Опыт</div>
+                  <div className="hud-num font-extrabold text-base text-[#48BFE3]">
+                    +{safeXp}
+                  </div>
+                </div>
+                <div className="bg-[#111E2A] rounded-xl p-2.5">
+                  <div className="text-[11px] text-[#8DAAC0]">ДНК (запас)</div>
+                  <div
+                    className={`hud-num font-extrabold text-base ${
+                      isDefeat ? 'text-[#7D97AB]' : 'text-[#54B878]'
+                    }`}
+                  >
+                    +{shownDna}
+                  </div>
+                </div>
+              </div>
+
+              {(shownRelics.length > 0 || shownCreatures.length > 0) && (
+                <div className="text-xs text-[#A8C2D6] space-y-1 bg-[#111E2A] rounded-xl p-3">
+                  {shownRelics.length > 0 && (
+                    <div>
+                      <span className="text-[#F5C242] font-semibold">Реликвии: </span>
+                      {shownRelics.join(', ')}
+                    </div>
+                  )}
+                  {shownCreatures.length > 0 && (
+                    <div>
+                      <span className="text-[#54B878] font-semibold">В трюме: </span>
+                      {shownCreatures.join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={onCloseMissionResult}
+                className="w-full py-2.5 rounded-xl bg-[#E87A30] hover:bg-[#F38C45] border border-[#F5C242] text-white font-display font-bold text-sm cursor-pointer"
+              >
+                Продолжить на орбите
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* МЕНЮ ПАУЗЫ (без кнопки телепорта на Родную планету — летим вручную!) */}
       {paused && (

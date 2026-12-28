@@ -873,6 +873,77 @@ export function buildSpaceshipMesh(
     }
   }
 
+  // 7d. Боковые десантные капсулы (Десантный отсек Ур. 1..4 -> 3 / 4 / 5 / 6 бойцов)
+  const crewBayLvl = Math.max(
+    1,
+    Math.min(4, Math.floor(tech?.crewBayLevel ?? config.crewBayLevel ?? 1)),
+  );
+  const crewPodGlowMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(crewBayLvl >= 4 ? '#F5C242' : crewBayLvl >= 3 ? '#6EE7B7' : '#54B878'),
+  });
+  const podScale = 1 + (crewBayLvl - 1) * 0.18;
+  const podRadius = 0.155 * podScale * sHull;
+  const podLen = (0.42 + (crewBayLvl - 1) * 0.16) * sHull;
+  const podsPerSide = crewBayLvl >= 3 ? 2 : 1;
+
+  for (const side of [-1, 1]) {
+    const basePodX = side * (hullHalfWidth * 0.96 + podRadius * 0.75);
+    const basePodY = -0.24 * sHull;
+
+    for (let p = 0; p < podsPerSide; p++) {
+      const podZ = (podsPerSide === 2 ? (p === 0 ? 0.42 : -0.34) : 0.24) * sHull;
+      const curRadius = p === 0 ? podRadius : podRadius * 0.86;
+      const curLen = p === 0 ? podLen : podLen * 0.84;
+
+      const strut = new THREE.Mesh(
+        new THREE.BoxGeometry(0.28 * sHull, 0.12 * sHull, curLen * 0.72),
+        darkTrimMat,
+      );
+      strut.position.set(basePodX - side * curRadius * 0.7, basePodY + 0.06 * sHull, podZ);
+      ship.add(strut);
+
+      const capsule = new THREE.Mesh(
+        new THREE.CapsuleGeometry(curRadius, curLen, 8, 12),
+        secondaryMat,
+      );
+      capsule.rotation.x = Math.PI / 2;
+      capsule.position.set(basePodX, basePodY, podZ);
+      ship.add(capsule);
+
+      const hatchBand = new THREE.Mesh(
+        new THREE.CylinderGeometry(curRadius * 1.08, curRadius * 1.08, curLen * 0.34, 12),
+        darkTrimMat,
+      );
+      hatchBand.rotation.x = Math.PI / 2;
+      hatchBand.position.set(basePodX, basePodY, podZ + curLen * 0.08);
+      ship.add(hatchBand);
+
+      const viewport = new THREE.Mesh(
+        new THREE.SphereGeometry(curRadius * 0.48, 10, 8),
+        crewPodGlowMat,
+      );
+      viewport.position.set(basePodX + side * curRadius * 0.74, basePodY, podZ + curLen * 0.16);
+      ship.add(viewport);
+
+      const frontLens = new THREE.Mesh(
+        new THREE.SphereGeometry(curRadius * 0.46, 10, 8),
+        crewPodGlowMat,
+      );
+      frontLens.position.set(basePodX, basePodY, podZ + curLen * 0.56 + curRadius * 0.52);
+      ship.add(frontLens);
+
+      // На Ур.4 (6 бойцов) добавляем бронированные золотые ободы и нижний шлюзовой маяк
+      if (crewBayLvl >= 4) {
+        const heavyRing = new THREE.Mesh(
+          new THREE.TorusGeometry(curRadius * 1.12, 0.032 * sHull, 8, 16),
+          accentMat,
+        );
+        heavyRing.position.set(basePodX, basePodY, podZ - curLen * 0.25);
+        ship.add(heavyRing);
+      }
+    }
+  }
+
   ship.userData.thrusters = thrusters;
   return ship;
 }

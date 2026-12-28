@@ -9,10 +9,12 @@ import {
   Rocket,
   Thermometer,
   Wind,
+  Users,
 } from 'lucide-react';
 import {
   ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
+  CREW_BAY_LEVELS,
   EconomyCost,
   FUEL_TANK_LEVELS,
   LASER_LEVELS,
@@ -26,6 +28,7 @@ import {
   SpaceInventory,
   THERMO_GUN_LEVELS,
   canAffordCost,
+  getShipCrewCapacity,
 } from '../core/spaceEconomy';
 import { spaceAudio } from '../core/audioEngine';
 
@@ -41,6 +44,7 @@ interface EquipmentShopPanelProps {
   onUpgradeMissile: () => void;
   onUpgradeThermoGun: () => void;
   onUpgradeAtmoGun: () => void;
+  onUpgradeCrewBay: () => void;
   compact?: boolean;
 }
 
@@ -99,8 +103,17 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
   onUpgradeMissile,
   onUpgradeThermoGun,
   onUpgradeAtmoGun,
+  onUpgradeCrewBay,
   compact = false,
 }) => {
+  const crewBayLvl = Math.max(1, Math.min(4, tech.crewBayLevel ?? 1));
+  const curCrewBay = CREW_BAY_LEVELS[crewBayLvl] ?? CREW_BAY_LEVELS[1];
+  const nextCrewBay = crewBayLvl < 4 ? CREW_BAY_LEVELS[crewBayLvl + 1] : null;
+  const crewCapacity = getShipCrewCapacity(crewBayLvl);
+  const canBuyCrewBay = nextCrewBay?.upgradeCost
+    ? canAffordCost(money, resources, nextCrewBay.upgradeCost)
+    : false;
+
   const curFuel = FUEL_TANK_LEVELS[tech.fuelTankLevel] ?? FUEL_TANK_LEVELS[1];
   const nextFuel = tech.fuelTankLevel < 4 ? FUEL_TANK_LEVELS[tech.fuelTankLevel + 1] : null;
   const canBuyFuel = nextFuel?.upgradeCost ? canAffordCost(money, resources, nextFuel.upgradeCost) : false;
@@ -260,10 +273,61 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
         </div>
       </div>
 
-      {/* 2. Топливные баки, Ракеты, Лазеры, Ускорители */}
+      {/* 2. Десантный отсек, Топливные баки, Ракеты, Лазеры, Ускорители */}
       <div className="space-y-2">
         <div className="text-[11px] font-display font-bold uppercase tracking-wide text-[#F5C242]">
-          Баки, Ракеты и Системы корабля
+          Отсек десанта, Баки, Ракеты и Системы
+        </div>
+
+        {/* Десантный отсек (Ур. 1..4 -> 3..6 мест) */}
+        <div
+          data-testid="shop-crew-bay-card"
+          className="rounded-xl bg-[#122230] border border-[#54B878]/45 p-2.5 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Users className="w-4 h-4 text-[#54B878] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  Десантный отсек ({crewCapacity}/6 мест)
+                </div>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  {curCrewBay.name} · до {crewCapacity} бойцов в высадке
+                </div>
+              </div>
+            </div>
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#142D24] text-[#54B878] border border-[#54B878]/50 shrink-0">
+              Ур.{crewBayLvl}/4
+            </span>
+          </div>
+
+          {nextCrewBay && nextCrewBay.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  След.: {nextCrewBay.name} ({nextCrewBay.capacity} бойцов)
+                </div>
+                <PriceRow cost={nextCrewBay.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-crew-bay-btn"
+                disabled={!canBuyCrewBay}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeCrewBay();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                Улучшить
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный отсек десанта (6/6 мест)!</span>
+            </div>
+          )}
         </div>
 
         {/* Топливные баки */}

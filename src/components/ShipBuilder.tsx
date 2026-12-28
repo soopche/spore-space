@@ -17,6 +17,8 @@ import {
   Plus,
   Lock,
   Dna,
+  Users,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   CoreStats,
@@ -42,6 +44,7 @@ import {
   getShipXpToNextLevel,
 } from '../core/spaceContract';
 import {
+  CREW_BAY_LEVELS,
   RESOURCE_META,
   RESOURCE_TYPES,
   ResourceBag,
@@ -51,6 +54,7 @@ import {
   SpaceInventory,
   canAffordCost,
   getFuelTankCapacity,
+  getShipCrewCapacity,
   getShipModuleUnlockCost,
   makeModuleUnlockKey,
 } from '../core/spaceEconomy';
@@ -78,6 +82,7 @@ interface ShipBuilderProps {
   resources: ResourceBag;
   inventory: SpaceInventory;
   tech: ShipTechLevels;
+  squadCount: number;
   unlockedModules: string[];
   onChangeShipConfig: (next: ShipConfig) => void;
   onUnlockModule: (category: ShipModuleCategory, option: ShipModuleOption) => boolean;
@@ -88,6 +93,7 @@ interface ShipBuilderProps {
   onUpgradeMissile: () => void;
   onUpgradeThermoGun: () => void;
   onUpgradeAtmoGun: () => void;
+  onUpgradeCrewBay: () => void;
   onOpenDnaConverter: () => void;
   onLaunchToSpace: () => void;
 }
@@ -142,6 +148,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   resources,
   inventory,
   tech,
+  squadCount,
   unlockedModules,
   onChangeShipConfig,
   onUnlockModule,
@@ -152,6 +159,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   onUpgradeMissile,
   onUpgradeThermoGun,
   onUpgradeAtmoGun,
+  onUpgradeCrewBay,
   onOpenDnaConverter,
   onLaunchToSpace,
 }) => {
@@ -643,6 +651,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
               onUpgradeMissile={onUpgradeMissile}
               onUpgradeThermoGun={onUpgradeThermoGun}
               onUpgradeAtmoGun={onUpgradeAtmoGun}
+              onUpgradeCrewBay={onUpgradeCrewBay}
             />
           ) : category === 'modules' ? (
             <div className="space-y-3" data-testid="builder-special-modules">
@@ -1101,6 +1110,110 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           })}
         </div>
 
+        {/* Карточка прокачки «Десантный отсек (X/6 мест)» */}
+        {(() => {
+          const crewLvl = Math.max(1, Math.min(4, tech.crewBayLevel ?? 1));
+          const crewCap = getShipCrewCapacity(crewLvl);
+          const nextCrew = crewLvl < 4 ? CREW_BAY_LEVELS[crewLvl + 1] : null;
+          const canUpgradeCrew = nextCrew?.upgradeCost
+            ? canAffordCost(money, resources, nextCrew.upgradeCost)
+            : false;
+          const aliveReady = Math.min(squadCount, crewCap);
+          return (
+            <div
+              data-testid="builder-crew-bay-card"
+              className="rounded-xl bg-[#11202D] border border-[#54B878]/45 p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-3.5 h-3.5 text-[#54B878] shrink-0" />
+                  <span className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                    Десантный отсек ({crewCap}/6 мест)
+                  </span>
+                </div>
+                <span className="hud-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#142D24] text-[#54B878] border border-[#54B878]/50 shrink-0">
+                  Ур.{crewLvl}/4
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#9BB9CE]">На борту:</span>
+                <span
+                  data-testid="builder-crew-readout"
+                  className={`hud-num font-bold ${
+                    aliveReady < crewCap ? 'text-[#F5C242]' : 'text-[#54B878]'
+                  }`}
+                >
+                  Десант: {aliveReady}/{crewCap}
+                </span>
+              </div>
+
+              {aliveReady < crewCap && (
+                <div className="text-[10px] text-[#F5C242] leading-snug">
+                  Слетайте на родную планету, чтобы добрать бойцов
+                </div>
+              )}
+
+              {nextCrew && nextCrew.upgradeCost ? (
+                <div className="pt-1.5 border-t border-white/10 space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] text-[#A8C4D8]">
+                      Ур.{nextCrew.level}: до {nextCrew.capacity} бойцов
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="builder-upgrade-crew-bay-btn"
+                      disabled={!canUpgradeCrew}
+                      onClick={() => {
+                        spaceAudio.playVictory();
+                        onUpgradeCrewBay();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[10px] shrink-0 cursor-pointer"
+                    >
+                      Улучшить
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    <span
+                      className={`hud-num text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                        money >= nextCrew.upgradeCost.money
+                          ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
+                          : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
+                      }`}
+                    >
+                      {nextCrew.upgradeCost.money} Д.
+                    </span>
+                    {RESOURCE_TYPES.map((rk) => {
+                      const req = nextCrew.upgradeCost?.resources[rk] || 0;
+                      if (req <= 0) return null;
+                      const meta = RESOURCE_META[rk];
+                      const enough = (resources[rk] || 0) >= req;
+                      return (
+                        <span
+                          key={rk}
+                          className="hud-num text-[9px] font-semibold px-1 py-0.5 rounded border"
+                          style={{
+                            backgroundColor: enough ? meta.bgColor : 'rgba(120, 32, 32, 0.35)',
+                            borderColor: enough ? `${meta.color}88` : '#F05D5E',
+                            color: enough ? meta.color : '#FF9496',
+                          }}
+                        >
+                          {meta.shortName} {req}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1 text-[10px] text-[#54B878] font-semibold pt-0.5">
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>Максимум: 6 бойцов в отряде</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Сводка спецмодулей: Запас топлива, Ракеты [4]/[R] и Терраформ-пушки */}
         <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/25 p-2.5 grid grid-cols-3 gap-1.5 text-center">
           <div>
@@ -1125,7 +1238,9 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
 
         <div className="border-t border-[#48BFE3]/25 pt-2 text-[10px] text-[#83A2B8] space-y-0.5 leading-snug">
           <div className="text-[#C4DCEB] font-semibold">
-            Капитан Ур.{heroLevel} (из Этапа 2) · Десант до {captainBonuses.maxSquadSize}
+            Капитан Ур.{heroLevel} (из Этапа 2) · Десант:{' '}
+            {Math.min(squadCount, getShipCrewCapacity(tech.crewBayLevel))}/
+            {getShipCrewCapacity(tech.crewBayLevel)}
           </div>
           <div>
             Пассивные бонусы: +{captainBonuses.warpRangeBonus} пк варп · +{captainBonuses.armorBonus}{' '}

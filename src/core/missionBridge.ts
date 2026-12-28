@@ -22,6 +22,7 @@ import {
   getColonyStorageCap,
   getFuelTankCapacity,
   getPlanetResourceType,
+  getShipCrewCapacity,
   normalizeInventory,
   normalizeResources,
   normalizeTech,
@@ -215,7 +216,13 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
   });
 
   const syncedGalaxy = syncGalaxyOwnersWithRelations(migratedGalaxyRaw, factionRelations);
-  const tech = normalizeTech(parsed.tech);
+  const techRaw = normalizeTech(parsed.tech);
+  const resolvedCrewBayLevel = Math.max(
+    1,
+    Math.min(4, Math.floor(Number(parsed.tech?.crewBayLevel ?? parsed.shipConfig?.crewBayLevel ?? techRaw.crewBayLevel ?? 1))),
+  );
+  const tech = { ...techRaw, crewBayLevel: resolvedCrewBayLevel };
+  const syncedShipConfig = { ...shipConfig, crewBayLevel: resolvedCrewBayLevel };
   const maxFuel = getFuelTankCapacity(tech.fuelTankLevel);
   const rawMode = parsed.lastMode as string | undefined;
   const safeMode =
@@ -252,7 +259,7 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
     isHost: parsed.isHost ?? false,
     playerName: parsed.playerName ?? null,
     fromUrl: parsed.fromUrl ?? null,
-    shipConfig,
+    shipConfig: syncedShipConfig,
     shipHullHp: Math.max(1, Math.min(shipStats.shield, parsed.shipHullHp ?? shipStats.shield)),
     shipShield: Math.max(0, Math.min(shipStats.shield, parsed.shipShield ?? shipStats.shield)),
     shipEnergy: Math.max(0, Math.min(maxFuel, parsed.shipEnergy ?? maxFuel)),
@@ -370,30 +377,6 @@ export function createDefaultTestSave(): SpaceSaveState {
         maxHp: 320,
         upgradeTier: 2,
       },
-      {
-        id: 'sq-4',
-        name: 'Бриз #5',
-        role: 'flier',
-        level: 7,
-        maxHp: 290,
-        upgradeTier: 2,
-      },
-      {
-        id: 'sq-5',
-        name: 'Скала #6',
-        role: 'guardian',
-        level: 9,
-        maxHp: 640,
-        upgradeTier: 2,
-      },
-      {
-        id: 'sq-6',
-        name: 'Искра #7',
-        role: 'archer',
-        level: 8,
-        maxHp: 410,
-        upgradeTier: 1,
-      },
     ],
     room: null,
     isHost: false,
@@ -437,6 +420,9 @@ export function buildHomeVisitMission(
   returnUrl: string,
 ): SpaceToAdventureMission {
   const accumulatedDna = Math.max(0, Math.round(save.stage2DnaReserve ?? save.dnaPoints ?? 0));
+  const shipCrewCapacity = getShipCrewCapacity(
+    save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+  );
   return {
     mode: 'home_visit',
     missionInstanceId: `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -451,6 +437,7 @@ export function buildHomeVisitMission(
     difficulty: planet.difficulty,
     dnaBonus: accumulatedDna,
     dnaPoints: accumulatedDna,
+    shipCrewCapacity,
     hero: {
       species: save.species,
       diet: save.diet,
@@ -474,8 +461,10 @@ export function buildAdventureMission(
   if (planet.isHomeworld) {
     return buildHomeVisitMission(save, planet, returnUrl);
   }
-  const shipStats = computeShipStats(save.shipConfig, save.stats);
-  const deploySquad = save.squad.slice(0, shipStats.maxSquadSize);
+  const shipCrewCapacity = getShipCrewCapacity(
+    save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+  );
+  const deploySquad = save.squad.slice(0, shipCrewCapacity).map((m) => ({ ...m }));
 
   return {
     mode: 'adventure',
@@ -489,6 +478,7 @@ export function buildAdventureMission(
     skyColor: planet.skyColor,
     questType: planet.questType,
     difficulty: planet.difficulty,
+    shipCrewCapacity,
     hero: {
       species: save.species,
       diet: save.diet,

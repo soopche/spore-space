@@ -12,6 +12,7 @@ import {
   createStarterResources,
   createStarterTech,
   getFuelTankCapacity,
+  getShipCrewCapacity,
   type ResourceBag,
   type ResourceType,
   type ShipTechLevels,
@@ -101,6 +102,8 @@ export interface SpaceToAdventureMission {
   /** Накопленный бонус ДНК для траты на родной базе при mode === 'home_visit' */
   dnaBonus?: number;
   dnaPoints?: number;
+  /** Максимальная вместимость десантного отсека корабля (3..6 бойцов) */
+  shipCrewCapacity?: number;
   hero: {
     species: string;
     diet: DietType;
@@ -167,6 +170,7 @@ export interface ShipConfig {
   fuelTankId?: number; // 0..3 (Топливные баки)
   missilePodId?: number; // 0..3 (Ракетные поды)
   terraformGunId?: number; // 0..2 (Терраформ-пушки)
+  crewBayLevel?: number; // 1..4 (Десантный отсек: 3..6 бойцов)
   scales: ShipPartScales;
   primaryColor: string;
   secondaryColor: string;
@@ -1169,6 +1173,7 @@ export function normalizeShipConfig(raw: Partial<ShipConfig> | undefined, appear
     fuelTankId: clamp(raw?.fuelTankId ?? 0, 0, SHIP_FUEL_TANKS.length - 1),
     missilePodId: clamp(raw?.missilePodId ?? 0, 0, SHIP_MISSILE_PODS.length - 1),
     terraformGunId: clamp(raw?.terraformGunId ?? 0, 0, SHIP_TERRAFORM_GUNS.length - 1),
+    crewBayLevel: clamp(Math.floor(raw?.crewBayLevel ?? 1), 1, 4),
     scales,
     primaryColor: raw?.primaryColor || appearance?.primaryColor || '#E87A30',
     secondaryColor: raw?.secondaryColor || appearance?.secondaryColor || '#F5C242',
@@ -1578,10 +1583,13 @@ export function applyAdventureResultToSave(
         : (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + Math.max(0, result.dnaLoot || 0);
     const nextMoney = (save.money ?? save.credits ?? 0) + Math.max(0, result.creditsLoot || 0);
 
+    const shipCrewCapacity = getShipCrewCapacity(
+      save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+    );
     const rawSquad =
       Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
-        ? result.squadSurvivors
-        : save.squad;
+        ? result.squadSurvivors.slice(0, shipCrewCapacity)
+        : save.squad.slice(0, shipCrewCapacity);
     const hasCommander = rawSquad.some((m) => m.isCommander);
     const nextSquad: Stage2SquadTransfer[] = rawSquad.map((member, idx) => ({
       ...member,
@@ -1615,6 +1623,39 @@ export function applyAdventureResultToSave(
     };
 
     return { nextSave, applied: true, planetName: homeName };
+  }
+
+  // СТРОГАЯ СТРАХОВКА ПРИ ПОРАЖЕНИИ: начисляем ТОЛЬКО xpGained и обновляем выживший squad;
+  // creditsLoot, dnaLoot, relics, capturedCreatures и planetConquered полностью игнорируются (0 ресурсов).
+  if (result.status === 'defeat') {
+    const foundDefeat = findPlanetInGalaxy(save.galaxy, result.planetId);
+    const defeatPlanetName = foundDefeat?.planet.name ?? 'Неизвестная планета';
+
+    const safeXp = Math.max(0, Math.round(result.xpGained || 0));
+    const totalXp = save.heroXp + safeXp;
+    const levelUps = Math.floor(totalXp / 1000);
+    const nextLevel = save.heroLevel + levelUps;
+    const remainderXp = totalXp % 1000;
+
+    const shipCrewCapacity = getShipCrewCapacity(
+      save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+    );
+    const nextSquad: Stage2SquadTransfer[] = Array.isArray(result.squadSurvivors)
+      ? result.squadSurvivors.slice(0, shipCrewCapacity).map((m) => ({ ...m }))
+      : save.squad;
+
+    const nextSave: SpaceSaveState = {
+      ...save,
+      heroLevel: nextLevel,
+      heroXp: remainderXp,
+      squad: nextSquad,
+      currentSystemId: foundDefeat?.system.id ?? save.currentSystemId,
+      currentPlanetId: foundDefeat?.planet.id ?? save.currentPlanetId,
+      processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+      lastMode: 'planet_flight',
+    };
+
+    return { nextSave, applied: true, planetName: defeatPlanetName };
   }
 
   const found = findPlanetInGalaxy(save.galaxy, result.planetId);

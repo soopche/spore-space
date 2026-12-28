@@ -20,6 +20,7 @@ import { generateGalaxy } from './core/galaxyGenerator';
 import {
   ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
+  CREW_BAY_LEVELS,
   DNA_PER_MONEY,
   FUEL_TANK_LEVELS,
   LASER_LEVELS,
@@ -186,6 +187,19 @@ export default function App() {
         if (incoming.result.status === 'home_resupply') {
           spaceAudio.playBuildStage();
           notify('Экипаж и снаряжение обновлены на родной планете!', 6500);
+        } else if (incoming.result.status === 'defeat') {
+          spaceAudio.playClick();
+          setMissionResultModal({
+            result: {
+              ...incoming.result,
+              creditsLoot: 0,
+              dnaLoot: 0,
+              relics: [],
+              capturedCreatures: [],
+              planetConquered: false,
+            },
+            planetName,
+          });
         } else {
           spaceAudio.playVictory();
           setMissionResultModal({ result: incoming.result, planetName });
@@ -587,6 +601,33 @@ export default function App() {
           atmoSeconds: (prev.inventory.atmoSeconds || 0) + bonusSec,
         },
         tech: { ...prev.tech, atmoGunLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleUpgradeCrewBay = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const curLvl = Math.max(1, Math.min(4, prev.tech.crewBayLevel ?? 1));
+      if (curLvl >= 4) return prev;
+      const nextSpec = CREW_BAY_LEVELS[curLvl + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для улучшения Десантного отсека.');
+        return prev;
+      }
+      notify(
+        `Установлен ${nextSpec.name}: отряд до ${nextSpec.capacity} бойцов! Слетайте на родную планету, чтобы добрать бойцов.`,
+        6000,
+      );
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        shipConfig: { ...prev.shipConfig, crewBayLevel: nextSpec.level },
+        tech: { ...prev.tech, crewBayLevel: nextSpec.level },
       };
     });
   }, [notify]);
@@ -1413,6 +1454,7 @@ export default function App() {
               resources={save.resources}
               inventory={save.inventory}
               tech={save.tech}
+              squadCount={save.squad.length}
               unlockedModules={save.unlockedModules}
               onChangeShipConfig={handleChangeShipConfig}
               onUnlockModule={handleUnlockShipModule}
@@ -1423,6 +1465,7 @@ export default function App() {
               onUpgradeMissile={handleUpgradeMissile}
               onUpgradeThermoGun={handleUpgradeThermoGun}
               onUpgradeAtmoGun={handleUpgradeAtmoGun}
+              onUpgradeCrewBay={handleUpgradeCrewBay}
               onOpenDnaConverter={() => setShowDnaModal(true)}
               onLaunchToSpace={() => setMode('planet_flight')}
             />
@@ -1441,6 +1484,7 @@ export default function App() {
               cargo={save.cargo}
               inventory={save.inventory}
               tech={save.tech}
+              squadCount={save.squad.length}
               factionRelations={save.factionRelations}
               hudVisibility={hudVisibility}
               onUpdatePlanet={handleUpdateCurrentPlanet}
@@ -1591,6 +1635,7 @@ export default function App() {
                     onUpgradeMissile={handleUpgradeMissile}
                     onUpgradeThermoGun={handleUpgradeThermoGun}
                     onUpgradeAtmoGun={handleUpgradeAtmoGun}
+                    onUpgradeCrewBay={handleUpgradeCrewBay}
                   />
                 </div>
               </div>
