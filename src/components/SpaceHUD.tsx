@@ -759,15 +759,34 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
         </div>
       )}
 
-      {/* МОДАЛКА ИТОГОВ ВЫСАДКИ */}
+      {/* МОДАЛКА ИТОГОВ ВЫСАДКИ (единственная итоговая табличка после возврата с 4-го сайта) */}
       {missionResult && (() => {
-        const isDefeat = missionResult.result.status === 'defeat';
-        const safeXp = Math.max(0, Math.round(missionResult.result.xpGained || 0));
-        const shownCredits = isDefeat ? 0 : Math.max(0, Math.round(missionResult.result.creditsLoot || 0));
-        const shownDna = isDefeat ? 0 : Math.max(0, Math.round(missionResult.result.dnaLoot || 0));
-        const shownConquered = isDefeat ? false : Boolean(missionResult.result.planetConquered);
-        const shownRelics = isDefeat ? [] : missionResult.result.relics;
-        const shownCreatures = isDefeat ? [] : missionResult.result.capturedCreatures;
+        const res = missionResult.result;
+        const isDefeat = res.status === 'defeat';
+        const safeXp = Math.max(0, Math.round(Number(res.xpGained) || 0));
+        const shownCredits = isDefeat ? 0 : Math.max(0, Math.round(Number(res.creditsLoot) || 0));
+        const shownDna = isDefeat ? 0 : Math.max(0, Math.round(Number(res.dnaLoot) || 0));
+        const shownConquered = isDefeat ? false : Boolean(res.planetConquered);
+        const shownRelics = isDefeat || !Array.isArray(res.relics) ? [] : res.relics.filter(Boolean);
+        const shownCreatures =
+          isDefeat || !Array.isArray(res.capturedCreatures)
+            ? []
+            : res.capturedCreatures.filter(Boolean);
+        const rawKills =
+          typeof res.enemiesKilled === 'number'
+            ? res.enemiesKilled
+            : typeof res.kills === 'number'
+              ? res.kills
+              : null;
+        const shownKills =
+          rawKills !== null && Number.isFinite(rawKills) && rawKills >= 0
+            ? Math.round(rawKills)
+            : null;
+        const shownSurvivors = Array.isArray(res.squadSurvivors)
+          ? res.squadSurvivors
+          : Array.isArray(res.squad)
+            ? res.squad
+            : null;
 
         return (
           <div
@@ -798,9 +817,9 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                       isDefeat ? 'text-[#FF8D8E]' : 'text-[#54B878]'
                     }`}
                   >
-                    {missionResult.result.status === 'victory'
+                    {res.status === 'victory'
                       ? 'Победа в наземной миссии!'
-                      : missionResult.result.status === 'evacuated'
+                      : res.status === 'evacuated'
                         ? 'Эвакуация завершена'
                         : 'Поражение на планете'}
                   </div>
@@ -830,6 +849,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                 <div className="bg-[#111E2A] rounded-xl p-2.5">
                   <div className="text-[11px] text-[#8DAAC0]">Деньги</div>
                   <div
+                    data-testid="mission-result-credits"
                     className={`hud-num font-extrabold text-base ${
                       isDefeat ? 'text-[#7D97AB]' : 'text-[#F5C242]'
                     }`}
@@ -839,13 +859,17 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                 </div>
                 <div className="bg-[#111E2A] rounded-xl p-2.5">
                   <div className="text-[11px] text-[#8DAAC0]">Опыт</div>
-                  <div className="hud-num font-extrabold text-base text-[#48BFE3]">
+                  <div
+                    data-testid="mission-result-xp"
+                    className="hud-num font-extrabold text-base text-[#48BFE3]"
+                  >
                     +{safeXp}
                   </div>
                 </div>
                 <div className="bg-[#111E2A] rounded-xl p-2.5">
                   <div className="text-[11px] text-[#8DAAC0]">ДНК (запас)</div>
                   <div
+                    data-testid="mission-result-dna"
                     className={`hud-num font-extrabold text-base ${
                       isDefeat ? 'text-[#7D97AB]' : 'text-[#54B878]'
                     }`}
@@ -854,6 +878,51 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                   </div>
                 </div>
               </div>
+
+              {(shownKills !== null || shownSurvivors !== null) && (
+                <div className="bg-[#111E2A] rounded-xl p-3 space-y-2 text-xs">
+                  {shownKills !== null && (
+                    <div
+                      data-testid="mission-result-kills"
+                      className="flex items-center justify-between text-[#C5DCEA]"
+                    >
+                      <span className="text-[#8DAAC0]">Убито врагов</span>
+                      <span className="hud-num font-bold text-[#FF9B6A]">{shownKills}</span>
+                    </div>
+                  )}
+                  {shownSurvivors !== null && (
+                    <div data-testid="mission-result-survivors" className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[#8DAAC0]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-[#48BFE3]" />
+                          <span>Выживший отряд</span>
+                        </span>
+                        <span className="hud-num font-bold text-[#EAF4FA]">
+                          {shownSurvivors.length}
+                        </span>
+                      </div>
+                      {shownSurvivors.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {shownSurvivors.map((member, idx) => (
+                            <span
+                              key={member.id || `surv-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#1A2D3E] border border-[#48BFE3]/25 px-2 py-0.5 text-[11px] text-[#DCEEF8]"
+                            >
+                              {member.isCommander && (
+                                <Crown className="w-3 h-3 text-[#F5C242] shrink-0" />
+                              )}
+                              <span>{member.name}</span>
+                              <span className="text-[#7FA4BD]">Ур.{member.level}</span>
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[#FF9E9F]">Отряд погиб в бою</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {(shownRelics.length > 0 || shownCreatures.length > 0) && (
                 <div className="text-xs text-[#A8C2D6] space-y-1 bg-[#111E2A] rounded-xl p-3">

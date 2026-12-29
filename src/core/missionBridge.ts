@@ -820,6 +820,7 @@ export function createMockVictoryResult(
     relics: [`Артефакт ${planet.name}`],
     capturedCreatures: [`Экземпляр с ${planet.name}`],
     planetConquered: true,
+    enemiesKilled: 8 + planet.difficulty * 3,
     squadSurvivors: save.squad.map((m) => ({ ...m, level: m.level + 1 })),
   };
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AdventureToSpaceResult,
   BASE_SHIP_BUILD_BUDGET,
+  ESC_HOLD_EXIT_MS,
   PlanetTemplateId,
   QUEST_COOLDOWN_MS,
   SHIP_FUEL_TANKS,
@@ -23,6 +24,7 @@ import {
   getPlanetQuestCooldownRemainingSec,
   getShipBuildBudget,
   grantShipProgress,
+  isNativeBrowserFullscreen,
 } from './spaceContract';
 import {
   PLANET_TEMPLATE_META,
@@ -1573,3 +1575,124 @@ test('Food Bay progression (1..3), planet clearCount on fresh victory only, lega
   assert.equal(advMission.clearCount, 2);
   assert.equal(advMission.planetTemplateId, clearedTwicePlanet.planetTemplateId);
 });
+
+test('Exact Stage 4 reward accounting (1 modal, no hidden bonuses, F5 dedupe), Food Bay 1..3 ticket, and native F11 check', () => {
+  const base = createDefaultTestSave();
+  const targetPlanet = base.galaxy[0].planets[2];
+  const survivors = base.squad.slice(0, 2);
+
+  // 1. Строго точное начисление без скрытых множителей и бонусов + 1 модалка (initialToast === null)
+  resetBootstrapCacheForTests();
+  const exactPayload: AdventureToSpaceResult = {
+    missionInstanceId: 'exact_stage4_001',
+    planetId: targetPlanet.id,
+    status: 'victory',
+    xpGained: 185,
+    dnaLoot: 77,
+    creditsLoot: 345,
+    relics: ['Осколок Коралла'],
+    capturedCreatures: [],
+    planetConquered: false,
+    enemiesKilled: 14,
+    squadSurvivors: survivors,
+  };
+  const boot1 = bootstrapSpaceState({
+    hash: `#result=${encodeBase64UrlUtf8(exactPayload)}`,
+    search: '',
+    existingSave: base,
+    skipBrowserSideEffects: true,
+  });
+
+  assert.equal(boot1.source, 'quest_result');
+  assert.equal(boot1.initialToast, null, 'only the single mission-result modal should appear');
+  assert.ok(boot1.initialMissionResultModal, 'mission-result modal must open on fresh result');
+  assert.equal(boot1.initialMissionResultModal!.result.enemiesKilled, 14);
+  assert.equal(boot1.initialMissionResultModal!.result.squadSurvivors.length, 2);
+  assert.equal(boot1.save.money, base.money + 345, 'money must increase by exact creditsLoot only');
+  assert.equal(
+    boot1.save.stage2DnaReserve,
+    base.stage2DnaReserve + 77,
+    'stage2DnaReserve must increase by exact dnaLoot only',
+  );
+  assert.equal(boot1.save.heroXp, base.heroXp + 185, 'heroXp must increase by exact xpGained only');
+  assert.deepEqual(boot1.save.relics, [...base.relics, 'Осколок Коралла']);
+  assert.ok(boot1.save.processedMissionIds.includes('exact_stage4_001'));
+
+  // 2. Повторный разбор (F5 с тем же #result=) НЕ дублирует награды и НЕ открывает повторную модалку
+  resetBootstrapCacheForTests();
+  const bootDup = bootstrapSpaceState({
+    hash: `#result=${encodeBase64UrlUtf8(exactPayload)}`,
+    search: '',
+    existingSave: boot1.save,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootDup.save.money, boot1.save.money);
+  assert.equal(bootDup.save.stage2DnaReserve, boot1.save.stage2DnaReserve);
+  assert.equal(bootDup.save.heroXp, boot1.save.heroXp);
+  assert.equal(bootDup.save.relics.length, boot1.save.relics.length);
+  assert.equal(bootDup.initialMissionResultModal, null);
+
+  // 3. Даже без missionInstanceId fallback-ID защищает от дублирования
+  const noIdResult: AdventureToSpaceResult = {
+    missionInstanceId: '',
+    planetId: targetPlanet.id,
+    status: 'evacuated',
+    xpGained: 40,
+    dnaLoot: 12,
+    creditsLoot: 50,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: survivors,
+  };
+  const firstNoId = applyAdventureResultToSave(boot1.save, noIdResult);
+  assert.equal(firstNoId.applied, true);
+  assert.equal(firstNoId.nextSave.money, boot1.save.money + 50);
+  const secondNoId = applyAdventureResultToSave(firstNoId.nextSave, noIdResult);
+  assert.equal(secondNoId.applied, false);
+  assert.equal(secondNoId.nextSave.money, firstNoId.nextSave.money);
+
+  // 4. Поражение: строго 0 денег, 0 ДНК и 0 реликвий, только точный xpGained
+  const defeatRes = applyAdventureResultToSave(firstNoId.nextSave, {
+    missionInstanceId: 'exact_defeat_002',
+    planetId: targetPlanet.id,
+    status: 'defeat',
+    xpGained: 65,
+    dnaLoot: 999,
+    creditsLoot: 9999,
+    relics: ['Нельзя Получить'],
+    capturedCreatures: ['Нельзя'],
+    planetConquered: true,
+    enemiesKilled: 5,
+    squadSurvivors: [],
+  });
+  assert.equal(defeatRes.applied, true);
+  assert.equal(defeatRes.nextSave.money, firstNoId.nextSave.money);
+  assert.equal(defeatRes.nextSave.stage2DnaReserve, firstNoId.nextSave.stage2DnaReserve);
+  assert.equal(defeatRes.nextSave.relics.length, firstNoId.nextSave.relics.length);
+  assert.equal(defeatRes.nextSave.heroXp, firstNoId.nextSave.heroXp + 65);
+
+  // 5. Проверка foodCharges = 1, 2, 3 в ссылке #mission= на STAGE4_QUESTS_URL
+  for (const lvl of [1, 2, 3] as const) {
+    const withFood = {
+      ...base,
+      tech: { ...base.tech, foodBayLevel: lvl },
+      shipConfig: { ...base.shipConfig, foodBayLevel: lvl },
+    };
+    const mission = buildAdventureMission(withFood, targetPlanet, 'https://spore-space.vercel.app');
+    assert.equal(mission.foodCharges, lvl);
+    const url = buildStage2MissionUrl(mission, 'https://spore-space.vercel.app');
+    assert.ok(url.startsWith(`${STAGE4_QUESTS_URL}/`), 'adventure must route to Stage 4 site');
+    const hashPart = url.split('#mission=')[1];
+    const decoded = decodeBase64UrlUtf8<{ foodCharges: number }>(hashPart);
+    assert.equal(decoded.foodCharges, lvl);
+  }
+
+  // 6. Нативный F11 check (< 8px допуск) и время удержания Esc = 1000мс
+  assert.equal(ESC_HOLD_EXIT_MS, 1000);
+  assert.equal(isNativeBrowserFullscreen(1920, 1080, 1920, 1080), true);
+  assert.equal(isNativeBrowserFullscreen(1916, 1076, 1920, 1080), true);
+  assert.equal(isNativeBrowserFullscreen(1920, 1000, 1920, 1080), false);
+  assert.equal(isNativeBrowserFullscreen(1440, 900, 1920, 1080), false);
+});
+

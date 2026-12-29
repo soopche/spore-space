@@ -3,6 +3,7 @@ import { Rocket, Play, ExternalLink, X } from 'lucide-react';
 import {
   AdventureToSpaceResult,
   CargoItem,
+  ESC_HOLD_EXIT_MS,
   PlanetData,
   ShipConfig,
   ShipModuleOption,
@@ -15,6 +16,7 @@ import {
   getPlanetQuestCooldownRemainingSec,
   getShipBuildBudget,
   grantShipProgress,
+  isNativeBrowserFullscreen,
 } from './core/spaceContract';
 import {
   ATMO_GUN_LEVELS,
@@ -88,9 +90,19 @@ export default function App() {
   const [mode, setMode] = useState<SpaceGameMode>(() => INITIAL_BOOT.initialMode);
   const [paused, setPaused] = useState(false);
   const [hudVisibility, setHudVisibility] = useState<HudVisibilityMode>('full');
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(
-    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
-  );
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return false;
+    return (
+      Boolean(document.fullscreenElement) ||
+      isNativeBrowserFullscreen(
+        window.innerWidth,
+        window.innerHeight,
+        window.screen?.width ?? 0,
+        window.screen?.height ?? 0,
+      )
+    );
+  });
+  const [escHoldActive, setEscHoldActive] = useState(false);
   const [toast, setToast] = useState<ToastState>(() =>
     INITIAL_BOOT.initialToast
       ? { message: INITIAL_BOOT.initialToast.message, tone: INITIAL_BOOT.initialToast.tone }
@@ -110,6 +122,13 @@ export default function App() {
   const toastTimerRef = useRef<number>(0);
   const autoFullscreenTriedRef = useRef<boolean>(false);
   const bootFxAppliedRef = useRef<boolean>(false);
+  const modeRef = useRef<SpaceGameMode>(mode);
+  const escHoldTimerRef = useRef<number>(0);
+  const escHoldTriggeredRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   const notify = useCallback(
     (msg: string, durationMs = 4500, tone: 'info' | 'error' = 'info') => {
@@ -146,30 +165,91 @@ export default function App() {
     );
   }, []);
 
-  const toggleFullscreen = useCallback(() => {
-    if (typeof document === 'undefined') return;
-    if (document.fullscreenElement) {
-      document.exitFullscreen?.().catch(() => {});
-    } else {
-      document.documentElement.requestFullscreen?.().catch(() => {});
+  const checkNativeFullscreen = useCallback((): boolean => {
+    if (typeof window === 'undefined') return false;
+    return isNativeBrowserFullscreen(
+      window.innerWidth,
+      window.innerHeight,
+      window.screen?.width ?? 0,
+      window.screen?.height ?? 0,
+    );
+  }, []);
+
+  const lockEscapeKey = useCallback(() => {
+    const kb = (
+      navigator as Navigator & {
+        keyboard?: { lock?: (keys: string[]) => Promise<void>; unlock?: () => void };
+      }
+    ).keyboard;
+    kb?.lock?.(['Escape']).catch(() => {});
+  }, []);
+
+  const unlockEscapeKey = useCallback(() => {
+    const kb = (
+      navigator as Navigator & {
+        keyboard?: { lock?: (keys: string[]) => Promise<void>; unlock?: () => void };
+      }
+    ).keyboard;
+    try {
+      kb?.unlock?.();
+    } catch {
+      // ignore unsupported unlock
     }
   }, []);
 
-  // Синхронизация состояния полноэкранного режима
-  useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  const toggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    if (document.fullscreenElement) {
+      unlockEscapeKey();
+      document.exitFullscreen?.().catch(() => {});
+      return;
+    }
+    if (checkNativeFullscreen()) {
+      notify('Полный экран уже открыт через F11 — нажмите F11 для выхода.', 3200);
+      return;
+    }
+    document.documentElement
+      .requestFullscreen?.()
+      .then(() => lockEscapeKey())
+      .catch(() => {});
+  }, [checkNativeFullscreen, lockEscapeKey, unlockEscapeKey, notify]);
 
-  // Однократный мягкий автопереход в полноэкранный режим по первому клику/нажатию внутри игры
+  // Синхронизация состояния полноэкранного режима (DOM Fullscreen + нативный F11 + Keyboard Lock)
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const hasDomFs = Boolean(document.fullscreenElement);
+      if (hasDomFs) {
+        lockEscapeKey();
+      } else {
+        unlockEscapeKey();
+        window.clearTimeout(escHoldTimerRef.current);
+        escHoldTimerRef.current = 0;
+        escHoldTriggeredRef.current = false;
+        setEscHoldActive(false);
+      }
+      setIsFullscreen(hasDomFs || checkNativeFullscreen());
+    };
+    syncFullscreen();
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    window.addEventListener('resize', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      window.removeEventListener('resize', syncFullscreen);
+      unlockEscapeKey();
+    };
+  }, [checkNativeFullscreen, lockEscapeKey, unlockEscapeKey]);
+
+  // Однократный мягкий автопереход в полноэкранный режим по первому клику/нажатию (пропускаем, если уже в F11!)
   useEffect(() => {
     if (screen !== 'playing' || autoFullscreenTriedRef.current) return;
     const onFirstInteraction = () => {
       if (autoFullscreenTriedRef.current) return;
       autoFullscreenTriedRef.current = true;
-      if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen?.().catch(() => {});
+      if (!document.fullscreenElement && !checkNativeFullscreen()) {
+        document.documentElement
+          .requestFullscreen?.()
+          .then(() => lockEscapeKey())
+          .catch(() => {});
       }
       window.removeEventListener('pointerdown', onFirstInteraction);
       window.removeEventListener('keydown', onFirstInteraction);
@@ -180,7 +260,7 @@ export default function App() {
       window.removeEventListener('pointerdown', onFirstInteraction);
       window.removeEventListener('keydown', onFirstInteraction);
     };
-  }, [screen]);
+  }, [screen, checkNativeFullscreen, lockEscapeKey]);
 
   // Автосохранение прогресса в localStorage
   useEffect(() => {
@@ -258,8 +338,34 @@ export default function App() {
     (document.activeElement as HTMLElement | null)?.blur?.();
   }, [save]);
 
-  // Глобальные горячие клавиши (Escape, P, H — переключение HUD full/minimal/clean!)
+  // Короткое нажатие Esc: закрывает открытую модалку или переключает Паузу
+  const handleShortEscape = useCallback(() => {
+    if (missionResultModal) {
+      setMissionResultModal(null);
+    } else if (showDnaModal) {
+      setShowDnaModal(false);
+    } else if (showShopModal) {
+      setShowShopModal(false);
+    } else if (diplomacyFactionId !== undefined) {
+      setDiplomacyFactionId(undefined);
+    } else {
+      setPaused((p) => !p);
+    }
+  }, [missionResultModal, showDnaModal, showShopModal, diplomacyFactionId]);
+
+  // Глобальные горячие клавиши:
+  // - В DOM fullscreen удержание Esc 1.0 сек выходит из полного экрана, а короткое нажатие закрывает модалку / Паузу
+  // - В окне и нативном F11 Esc сразу закрывает модалку / Паузу
+  // - P (Пауза), H (переключение HUD full/minimal/clean)
   useEffect(() => {
+    const clearEscHold = () => {
+      if (escHoldTimerRef.current) {
+        window.clearTimeout(escHoldTimerRef.current);
+        escHoldTimerRef.current = 0;
+      }
+      setEscHoldActive(false);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (screen === 'title') {
@@ -268,37 +374,66 @@ export default function App() {
           if (hasExistingSave) continueEmpire();
           else startNewEmpire();
         }
-      } else {
-        if (e.code === 'Escape') {
-          e.preventDefault();
-          if (showDnaModal) {
-            setShowDnaModal(false);
-          } else if (showShopModal) {
-            setShowShopModal(false);
-          } else if (diplomacyFactionId !== undefined) {
-            setDiplomacyFactionId(undefined);
-          } else {
-            setPaused((p) => !p);
-          }
-        } else if (e.code === 'KeyP') {
-          e.preventDefault();
-          setPaused((p) => !p);
-        } else if (e.code === 'KeyH') {
-          e.preventDefault();
-          cycleHudVisibility();
+        return;
+      }
+
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        if (e.repeat) return;
+        if (document.fullscreenElement) {
+          escHoldTriggeredRef.current = false;
+          setEscHoldActive(true);
+          window.clearTimeout(escHoldTimerRef.current);
+          escHoldTimerRef.current = window.setTimeout(() => {
+            escHoldTimerRef.current = 0;
+            escHoldTriggeredRef.current = true;
+            setEscHoldActive(false);
+            unlockEscapeKey();
+            document.exitFullscreen?.().catch(() => {});
+          }, ESC_HOLD_EXIT_MS);
+        } else {
+          handleShortEscape();
         }
+      } else if (e.code === 'KeyP') {
+        e.preventDefault();
+        setPaused((p) => !p);
+      } else if (e.code === 'KeyH') {
+        e.preventDefault();
+        cycleHudVisibility();
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'Escape') return;
+      const hadActiveHold = escHoldTimerRef.current !== 0;
+      clearEscHold();
+      if (hadActiveHold && !escHoldTriggeredRef.current && screen === 'playing') {
+        handleShortEscape();
+      }
+      escHoldTriggeredRef.current = false;
+    };
+
+    const onWindowBlur = () => {
+      clearEscHold();
+      escHoldTriggeredRef.current = false;
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      clearEscHold();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+    };
   }, [
     screen,
     hasExistingSave,
     continueEmpire,
     startNewEmpire,
-    showDnaModal,
-    showShopModal,
-    diplomacyFactionId,
+    handleShortEscape,
+    unlockEscapeKey,
     cycleHudVisibility,
   ]);
 
@@ -564,7 +699,7 @@ export default function App() {
         `Установлен ${nextSpec.name}: отряд до ${nextSpec.capacity} бойцов! Слетайте на родную планету, чтобы добрать бойцов.`,
         6000,
       );
-      return {
+      const nextState: SpaceSaveState = {
         ...prev,
         money: paid.nextMoney,
         credits: paid.nextMoney,
@@ -572,6 +707,8 @@ export default function App() {
         shipConfig: { ...prev.shipConfig, crewBayLevel: nextSpec.level },
         tech: { ...prev.tech, crewBayLevel: nextSpec.level },
       };
+      saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+      return nextState;
     });
   }, [notify]);
 
@@ -591,7 +728,7 @@ export default function App() {
         `Установлен ${nextSpec.name}: запас еды на высадку — ${nextSpec.charges}/3 порции!`,
         5500,
       );
-      return {
+      const nextState: SpaceSaveState = {
         ...prev,
         money: paid.nextMoney,
         credits: paid.nextMoney,
@@ -599,6 +736,8 @@ export default function App() {
         shipConfig: { ...prev.shipConfig, foodBayLevel: nextSpec.level },
         tech: { ...prev.tech, foodBayLevel: nextSpec.level },
       };
+      saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+      return nextState;
     });
   }, [notify]);
 
@@ -1635,6 +1774,18 @@ export default function App() {
             </div>
           )}
         </>
+      )}
+
+      {/* Индикатор удержания Esc (1 сек) для выхода из DOM-полноэкранного режима */}
+      {escHoldActive && (
+        <div
+          data-testid="esc-hold-exit-indicator"
+          className="pointer-events-none fixed top-5 left-1/2 -translate-x-1/2 z-[95] px-4"
+        >
+          <div className="rounded-xl bg-[#0D1B28]/92 border border-[#48BFE3]/60 px-4 py-2 text-xs font-semibold text-[#DCEEF8] shadow-xl">
+            Удерживайте Esc 1 сек для выхода из полного экрана…
+          </div>
+        </div>
       )}
 
       {/* Красный тост ошибки синхронизации — виден на ЛЮБОМ экране (и на стартовом, и на орбите) */}

@@ -182,6 +182,10 @@ export interface AdventureToSpaceResult {
   squadSurvivors: Stage2SquadTransfer[];
   /** Альтернативное поле отряда при home_resupply */
   squad?: Stage2SquadTransfer[];
+  /** Количество убитых врагов в наземной миссии (для отчёта в модалке итогов) */
+  enemiesKilled?: number;
+  /** Алиас количества убитых врагов */
+  kills?: number;
   /** Обновлённые данные капитана при возврате с родной базы (status === 'home_resupply') */
   hero?: AdventureHeroUpdate;
 }
@@ -1761,7 +1765,11 @@ export function applyAdventureResultToSave(
     return { nextSave, applied: true, planetName: homeName };
   }
 
-  if (save.processedMissionIds.includes(result.missionInstanceId)) {
+  const effectiveMissionId =
+    (typeof result.missionInstanceId === 'string' && result.missionInstanceId.trim()) ||
+    `mis_${result.planetId || 'unknown'}_${result.status}_${Math.round(Number(result.xpGained) || 0)}_${Math.round(Number(result.creditsLoot) || 0)}_${Math.round(Number(result.dnaLoot) || 0)}`;
+
+  if (save.processedMissionIds.includes(effectiveMissionId)) {
     const existingPlanet = findPlanetInGalaxy(save.galaxy, result.planetId);
     return {
       nextSave: save,
@@ -1770,21 +1778,22 @@ export function applyAdventureResultToSave(
     };
   }
 
+  const shipCrewCapacity = getShipCrewCapacity(
+    save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+  );
+  const exactXp = Math.max(0, Math.round(Number(result.xpGained) || 0));
+
   // СТРОГАЯ СТРАХОВКА ПРИ ПОРАЖЕНИИ: начисляем ТОЛЬКО xpGained, обновляем выживший squad и вешаем КД 5 мин;
   // creditsLoot, dnaLoot, relics, capturedCreatures и planetConquered полностью игнорируются (0 ресурсов).
   if (result.status === 'defeat') {
     const foundDefeat = findPlanetInGalaxy(save.galaxy, result.planetId);
     const defeatPlanetName = foundDefeat?.planet.name ?? 'Неизвестная планета';
 
-    const safeXp = Math.max(0, Math.round(result.xpGained || 0));
-    const totalXp = save.heroXp + safeXp;
+    const totalXp = save.heroXp + exactXp;
     const levelUps = Math.floor(totalXp / 1000);
     const nextLevel = save.heroLevel + levelUps;
     const remainderXp = totalXp % 1000;
 
-    const shipCrewCapacity = getShipCrewCapacity(
-      save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
-    );
     const nextSquad: Stage2SquadTransfer[] = Array.isArray(result.squadSurvivors)
       ? result.squadSurvivors.slice(0, shipCrewCapacity).map((m) => ({ ...m }))
       : save.squad;
@@ -1799,7 +1808,7 @@ export function applyAdventureResultToSave(
       galaxy: galaxyWithCooldown,
       currentSystemId: foundDefeat?.system.id ?? save.currentSystemId,
       currentPlanetId: foundDefeat?.planet.id ?? save.currentPlanetId,
-      processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+      processedMissionIds: [...save.processedMissionIds, effectiveMissionId],
       lastMode: 'planet_flight',
     };
 
@@ -1826,7 +1835,13 @@ export function applyAdventureResultToSave(
     }
   }
 
-  const nextRelics = [...save.relics, ...(result.relics || [])];
+  // Строго точные значения из квитанции 4-го сайта: без скрытых множителей, бонусов за сложность и авто-бонусов
+  const exactCredits = Math.max(0, Math.round(Number(result.creditsLoot) || 0));
+  const exactDna = Math.max(0, Math.round(Number(result.dnaLoot) || 0));
+  const exactRelics = Array.isArray(result.relics)
+    ? result.relics.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+    : [];
+  const nextRelics = [...save.relics, ...exactRelics];
   const questCooldownUntil = nowMs + QUEST_COOLDOWN_MS;
 
   const nextGalaxy: StarSystemData[] = save.galaxy.map((sys) => {
@@ -1866,23 +1881,22 @@ export function applyAdventureResultToSave(
     };
   });
 
-  // Опыт персонажа (сохранения Игры 2) + Опыт и очки строительства Корабля!
-  const totalXp = save.heroXp + Math.max(0, result.xpGained || 0);
+  // Точный опыт персонажа (+exactXp) и прогресс корабля без скрытых бонусов к деньгам/ДНК/реликвиям
+  const totalXp = save.heroXp + exactXp;
   const levelUps = Math.floor(totalXp / 1000);
   const nextLevel = save.heroLevel + levelUps;
   const remainderXp = totalXp % 1000;
 
   const shipXpGain = result.status === 'victory' ? 180 + (result.planetConquered ? 100 : 0) : 60;
-  const shipBonusBuild = result.status === 'victory' ? 50 + (result.relics?.length || 0) * 20 : 15;
+  const shipBonusBuild = result.status === 'victory' ? 50 + exactRelics.length * 20 : 15;
 
   const nextSquad =
-    result.squadSurvivors && result.squadSurvivors.length > 0
-      ? result.squadSurvivors
+    Array.isArray(result.squadSurvivors) && result.squadSurvivors.length > 0
+      ? result.squadSurvivors.slice(0, shipCrewCapacity).map((m) => ({ ...m }))
       : save.squad;
 
-  const nextMoney = (save.money ?? save.credits ?? 0) + Math.max(0, result.creditsLoot || 0);
-  const nextDnaReserve =
-    (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + Math.max(0, result.dnaLoot || 0);
+  const nextMoney = (save.money ?? save.credits ?? 0) + exactCredits;
+  const nextDnaReserve = (save.stage2DnaReserve ?? save.dnaPoints ?? 0) + exactDna;
 
   const intermediate: SpaceSaveState = {
     ...save,
@@ -1898,7 +1912,7 @@ export function applyAdventureResultToSave(
     galaxy: nextGalaxy,
     currentSystemId: found?.system.id ?? save.currentSystemId,
     currentPlanetId: found?.planet.id ?? save.currentPlanetId,
-    processedMissionIds: [...save.processedMissionIds, result.missionInstanceId],
+    processedMissionIds: [...save.processedMissionIds, effectiveMissionId],
     lastMode: 'planet_flight',
   };
 
@@ -1967,3 +1981,27 @@ export function formatPlanetClearBadge(clearCount?: number): string | null {
   const word = mod100 >= 12 && mod100 <= 14 ? 'раз' : mod10 >= 2 && mod10 <= 4 ? 'раза' : 'раз';
   return `Пройдено: ${n} ${word} • Усиленная охрана`;
 }
+
+/** Время удержания Esc (мс) для выхода из полноэкранного режима DOM */
+export const ESC_HOLD_EXIT_MS = 1000;
+
+/** Проверяет, открыт ли браузер в нативном полноэкранном режиме F11 */
+export function isNativeBrowserFullscreen(
+  innerWidth: number,
+  innerHeight: number,
+  screenWidth: number,
+  screenHeight: number,
+): boolean {
+  if (
+    !Number.isFinite(innerWidth) ||
+    !Number.isFinite(innerHeight) ||
+    !Number.isFinite(screenWidth) ||
+    !Number.isFinite(screenHeight) ||
+    screenWidth <= 0 ||
+    screenHeight <= 0
+  ) {
+    return false;
+  }
+  return Math.abs(innerHeight - screenHeight) < 8 && Math.abs(innerWidth - screenWidth) < 8;
+}
+
