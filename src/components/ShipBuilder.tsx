@@ -18,6 +18,7 @@ import {
   Lock,
   Dna,
   Users,
+  Utensils,
   CheckCircle2,
 } from 'lucide-react';
 import {
@@ -45,6 +46,7 @@ import {
 } from '../core/spaceContract';
 import {
   CREW_BAY_LEVELS,
+  FOOD_BAY_LEVELS,
   RESOURCE_META,
   RESOURCE_TYPES,
   ResourceBag,
@@ -55,6 +57,7 @@ import {
   canAffordCost,
   getFuelTankCapacity,
   getShipCrewCapacity,
+  getShipFoodCharges,
   getShipModuleUnlockCost,
   makeModuleUnlockKey,
 } from '../core/spaceEconomy';
@@ -94,6 +97,7 @@ interface ShipBuilderProps {
   onUpgradeThermoGun: () => void;
   onUpgradeAtmoGun: () => void;
   onUpgradeCrewBay: () => void;
+  onUpgradeFoodBay: () => void;
   onOpenDnaConverter: () => void;
   onLaunchToSpace: () => void;
 }
@@ -160,6 +164,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   onUpgradeThermoGun,
   onUpgradeAtmoGun,
   onUpgradeCrewBay,
+  onUpgradeFoodBay,
   onOpenDnaConverter,
   onLaunchToSpace,
 }) => {
@@ -652,6 +657,7 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
               onUpgradeThermoGun={onUpgradeThermoGun}
               onUpgradeAtmoGun={onUpgradeAtmoGun}
               onUpgradeCrewBay={onUpgradeCrewBay}
+              onUpgradeFoodBay={onUpgradeFoodBay}
             />
           ) : category === 'modules' ? (
             <div className="space-y-3" data-testid="builder-special-modules">
@@ -1208,6 +1214,99 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                 <div className="flex items-center gap-1 text-[10px] text-[#54B878] font-semibold pt-0.5">
                   <CheckCircle2 className="w-3 h-3 shrink-0" />
                   <span>Максимум: 6 бойцов в отряде</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Карточка прокачки «Припасы десанта: X/3 еды» */}
+        {(() => {
+          const foodLvl = Math.max(1, Math.min(3, tech.foodBayLevel ?? 1));
+          const foodCharges = getShipFoodCharges(foodLvl);
+          const nextFood = foodLvl < 3 ? FOOD_BAY_LEVELS[foodLvl + 1] : null;
+          const canUpgradeFood = nextFood?.upgradeCost
+            ? canAffordCost(money, resources, nextFood.upgradeCost)
+            : false;
+          return (
+            <div
+              data-testid="builder-food-bay-card"
+              className="rounded-xl bg-[#11202D] border border-[#F5C242]/45 p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Utensils className="w-3.5 h-3.5 text-[#F5C242] shrink-0" />
+                  <span
+                    data-testid="builder-food-readout"
+                    className="font-display font-bold text-xs text-[#EAF4FA] truncate"
+                  >
+                    Припасы десанта: {foodCharges}/3 еды
+                  </span>
+                </div>
+                <span className="hud-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#2A2212] text-[#F5C242] border border-[#F5C242]/50 shrink-0">
+                  Ур.{foodLvl}/3
+                </span>
+              </div>
+
+              <div className="text-[10px] text-[#9BB9CE] leading-snug">
+                Полевой паёк на наземную высадку: {foodCharges}{' '}
+                {foodCharges === 1 ? 'порция' : 'порции'}
+              </div>
+
+              {nextFood && nextFood.upgradeCost ? (
+                <div className="pt-1.5 border-t border-white/10 space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px] text-[#A8C4D8]">
+                      Ур.{nextFood.level}: {nextFood.charges} порции еды
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="builder-upgrade-food-bay-btn"
+                      disabled={!canUpgradeFood}
+                      onClick={() => {
+                        spaceAudio.playVictory();
+                        onUpgradeFoodBay();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[10px] shrink-0 cursor-pointer"
+                    >
+                      Улучшить
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    <span
+                      className={`hud-num text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                        money >= nextFood.upgradeCost.money
+                          ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
+                          : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
+                      }`}
+                    >
+                      {nextFood.upgradeCost.money} Д.
+                    </span>
+                    {RESOURCE_TYPES.map((rk) => {
+                      const req = nextFood.upgradeCost?.resources[rk] || 0;
+                      if (req <= 0) return null;
+                      const meta = RESOURCE_META[rk];
+                      const enough = (resources[rk] || 0) >= req;
+                      return (
+                        <span
+                          key={rk}
+                          className="hud-num text-[9px] font-semibold px-1 py-0.5 rounded border"
+                          style={{
+                            backgroundColor: enough ? meta.bgColor : 'rgba(120, 32, 32, 0.35)',
+                            borderColor: enough ? `${meta.color}88` : '#F05D5E',
+                            color: enough ? meta.color : '#FF9496',
+                          }}
+                        >
+                          {meta.shortName} {req}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1 text-[10px] text-[#54B878] font-semibold pt-0.5">
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>Максимум: 3 порции еды на высадку</span>
                 </div>
               )}
             </div>

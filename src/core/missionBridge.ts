@@ -480,6 +480,7 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
         factionId: plFactionId,
         planetTemplateId: resolvedTemplateId,
         questCooldownUntil: validCooldownUntil,
+        clearCount: Math.max(0, Math.floor(Number(pl.clearCount ?? 0))),
       };
     });
 
@@ -500,8 +501,16 @@ export function migrateSpaceSave(rawInput: unknown): SpaceSaveState | null {
     1,
     Math.min(4, Math.floor(Number(parsed.tech?.crewBayLevel ?? parsed.shipConfig?.crewBayLevel ?? techRaw.crewBayLevel ?? 1))),
   );
-  const tech = { ...techRaw, crewBayLevel: resolvedCrewBayLevel };
-  const syncedShipConfig = { ...shipConfig, crewBayLevel: resolvedCrewBayLevel };
+  const resolvedFoodBayLevel = Math.max(
+    1,
+    Math.min(3, Math.floor(Number(parsed.tech?.foodBayLevel ?? parsed.shipConfig?.foodBayLevel ?? techRaw.foodBayLevel ?? 1))),
+  );
+  const tech = { ...techRaw, crewBayLevel: resolvedCrewBayLevel, foodBayLevel: resolvedFoodBayLevel };
+  const syncedShipConfig = {
+    ...shipConfig,
+    crewBayLevel: resolvedCrewBayLevel,
+    foodBayLevel: resolvedFoodBayLevel,
+  };
   const maxFuel = getFuelTankCapacity(tech.fuelTankLevel);
   const rawMode = parsed.lastMode as string | undefined;
   const safeMode =
@@ -749,6 +758,11 @@ export function buildAdventureMission(
   const shipCrewCapacity = getShipCrewCapacity(
     save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
   );
+  const foodCharges = Math.min(
+    3,
+    Math.max(1, Math.floor(Number(save.tech?.foodBayLevel ?? save.shipConfig?.foodBayLevel ?? 1))),
+  );
+  const clearCount = Math.max(0, Math.floor(Number(planet.clearCount ?? 0)));
   const deploySquad = save.squad.slice(0, shipCrewCapacity).map((m) => ({ ...m }));
 
   return {
@@ -765,6 +779,8 @@ export function buildAdventureMission(
     planetTemplateId: planet.planetTemplateId ?? resolvePlanetTemplateId(planet),
     difficulty: planet.difficulty,
     shipCrewCapacity,
+    foodCharges,
+    clearCount,
     hero: {
       species: save.species,
       diet: save.diet,

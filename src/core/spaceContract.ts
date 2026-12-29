@@ -134,6 +134,10 @@ export interface SpaceToAdventureMission {
   stage2DnaReserve?: number;
   /** Максимальная вместимость десантного отсека корабля (3..6 бойцов) */
   shipCrewCapacity?: number;
+  /** Запас порций еды на наземную высадку (1..3, от Отсека припасов) */
+  foodCharges?: number;
+  /** Сколько раз планета уже была пройдена победой (усиливает охрану на 4-м сайте) */
+  clearCount?: number;
   hero: {
     species: string;
     diet: DietType;
@@ -209,6 +213,7 @@ export interface ShipConfig {
   missilePodId?: number; // 0..3 (Ракетные поды)
   terraformGunId?: number; // 0..2 (Терраформ-пушки)
   crewBayLevel?: number; // 1..4 (Десантный отсек: 3..6 бойцов)
+  foodBayLevel?: number; // 1..3 (Отсек припасов: 1..3 порции еды)
   scales: ShipPartScales;
   primaryColor: string;
   secondaryColor: string;
@@ -372,6 +377,8 @@ export interface PlanetData {
   planetTemplateId?: PlanetTemplateId;
   /** Timestamp (Date.now() мс), до которого повторная высадка на чужую планету заблокирована (5 мин) */
   questCooldownUntil?: number;
+  /** Сколько раз игрок успешно зачищал эту планету на 4-м сайте (по умолчанию 0) */
+  clearCount?: number;
   pois: PlanetPOI[];
   surfaceEntities: PlanetSurfaceEntity[];
 }
@@ -1216,6 +1223,7 @@ export function normalizeShipConfig(raw: Partial<ShipConfig> | undefined, appear
     missilePodId: clamp(raw?.missilePodId ?? 0, 0, SHIP_MISSILE_PODS.length - 1),
     terraformGunId: clamp(raw?.terraformGunId ?? 0, 0, SHIP_TERRAFORM_GUNS.length - 1),
     crewBayLevel: clamp(Math.floor(raw?.crewBayLevel ?? 1), 1, 4),
+    foodBayLevel: clamp(Math.floor(raw?.foodBayLevel ?? 1), 1, 3),
     scales,
     primaryColor: raw?.primaryColor || appearance?.primaryColor || '#E87A30',
     secondaryColor: raw?.secondaryColor || appearance?.secondaryColor || '#F5C242',
@@ -1828,11 +1836,16 @@ export function applyAdventureResultToSave(
     const updatedPlanets = sys.planets.map((p) => {
       if (p.id !== result.planetId) return p;
       const conquered = p.conquered || Boolean(result.planetConquered);
+      const nextClearCount =
+        result.status === 'victory' && !p.isHomeworld
+          ? Math.max(0, Math.floor(Number(p.clearCount ?? 0))) + 1
+          : Math.max(0, Math.floor(Number(p.clearCount ?? 0)));
       return {
         ...p,
         conquered,
         scanned: true,
         questCooldownUntil: p.isHomeworld ? undefined : questCooldownUntil,
+        clearCount: nextClearCount,
         owner: conquered ? ('player' as const) : p.owner,
         factionId: conquered ? null : p.factionId,
         colonyCount: conquered ? Math.max(1, p.colonyCount) : p.colonyCount,
@@ -1943,4 +1956,14 @@ export function getDietLabel(diet: DietType): string {
     case 'omnivore':
       return 'Всеядный';
   }
+}
+
+/** Форматирует пометку повторного прохождения планеты для сканера и кнопки высадки */
+export function formatPlanetClearBadge(clearCount?: number): string | null {
+  const n = Math.max(0, Math.floor(Number(clearCount ?? 0)));
+  if (n <= 0) return null;
+  const mod100 = n % 100;
+  const mod10 = n % 10;
+  const word = mod100 >= 12 && mod100 <= 14 ? 'раз' : mod10 >= 2 && mod10 <= 4 ? 'раза' : 'раз';
+  return `Пройдено: ${n} ${word} • Усиленная охрана`;
 }

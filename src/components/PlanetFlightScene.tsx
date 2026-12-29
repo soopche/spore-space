@@ -37,6 +37,7 @@ import {
   ShipConfig,
   clamp,
   computePlanetTScore,
+  formatPlanetClearBadge,
   getPlanetQuestCooldownRemainingSec,
   getSpeciesArchetypeLabel,
 } from '../core/spaceContract';
@@ -64,6 +65,7 @@ import {
   getMissileSpec,
   getNextResourceCountdownSec,
   getShipCrewCapacity,
+  getShipFoodCharges,
   getThermoGunSpec,
 } from '../core/spaceEconomy';
 import {
@@ -1118,9 +1120,10 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       const sizeMeta = PLANET_SIZE_META[p.sizeClass];
       const tplId = p.planetTemplateId ?? resolvePlanetTemplateId(p);
       const tplMeta = PLANET_TEMPLATE_META[tplId];
+      const clearBadge = p.isHomeworld ? null : formatPlanetClearBadge(p.clearCount);
       const trialInfo = p.isHomeworld
         ? `квест «${qMeta.label}»`
-        : `испытание «${tplMeta.name}» (${tplMeta.biomeLabel})`;
+        : `испытание «${tplMeta.name}» (${tplMeta.biomeLabel})${clearBadge ? ` · ${clearBadge}` : ''}`;
       onNotify(
         isFirstScan
           ? `Сканирование: ${sizeMeta.label}, ресурс «${resMeta.name}», ${trialInfo} (+75 XP, +15 очк. сборки)`
@@ -3469,6 +3472,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const isQuestOnCooldown = !planet.isHomeworld && questCooldownRemainingSec > 0;
   const planetTemplateId = planet.planetTemplateId ?? resolvePlanetTemplateId(planet);
   const planetTemplateMeta = PLANET_TEMPLATE_META[planetTemplateId];
+  const planetClearBadge = planet.isHomeworld ? null : formatPlanetClearBadge(planet.clearCount);
 
   const handleStage2Click = () => {
     if (isDescending || isQuestOnCooldown) return;
@@ -4114,9 +4118,10 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             </button>
           )}
 
-          {/* Компактная сводка десанта перед высадкой */}
+          {/* Компактная сводка десанта и припасов перед высадкой */}
           {(() => {
             const crewCap = getShipCrewCapacity(tech.crewBayLevel ?? 1);
+            const foodCharges = getShipFoodCharges(tech.foodBayLevel ?? 1);
             const aliveReady = Math.min(squadCount, crewCap);
             const hasFreeSeats = aliveReady < crewCap;
             return (
@@ -4129,13 +4134,23 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     <Users className="w-3.5 h-3.5 text-[#54B878] shrink-0" />
                     <span>Десант:</span>
                   </span>
-                  <span
-                    className={`hud-num font-extrabold ${
-                      hasFreeSeats ? 'text-[#F5C242]' : 'text-[#54B878]'
-                    }`}
-                  >
-                    {aliveReady}/{crewCap}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`hud-num font-extrabold ${
+                        hasFreeSeats ? 'text-[#F5C242]' : 'text-[#54B878]'
+                      }`}
+                    >
+                      {aliveReady}/{crewCap}
+                    </span>
+                    <span className="text-[#48BFE3]/40">·</span>
+                    <span
+                      data-testid="flight-food-readout"
+                      className="hud-num font-bold text-[#F5C242]"
+                      title="Запас порций еды на высадку"
+                    >
+                      Еда {foodCharges}/3
+                    </span>
+                  </div>
                 </div>
                 {hasFreeSeats && (
                   <div className="text-[10px] text-[#F5C242] leading-snug">
@@ -4167,16 +4182,28 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             ) : (
               <Rocket className="w-4 h-4 shrink-0" />
             )}
-            <span className="leading-snug text-center">
-              {isDescending
-                ? planet.isHomeworld
-                  ? 'Посадка на базу...'
-                  : 'Спуск капсулы...'
-                : isQuestOnCooldown
-                  ? `Повторная высадка через ${formatCountdownMMSS(questCooldownRemainingSec)}`
-                  : planet.isHomeworld
-                    ? 'Сесть на родную планету (База / Нанять отряд)'
-                    : `Высадиться: ${planetTemplateMeta.name} (${planetTemplateMeta.biomeLabel})`}
+            <span className="leading-snug text-center flex flex-col items-center">
+              <span>
+                {isDescending
+                  ? planet.isHomeworld
+                    ? 'Посадка на базу...'
+                    : 'Спуск капсулы...'
+                  : isQuestOnCooldown
+                    ? `Повторная высадка через ${formatCountdownMMSS(questCooldownRemainingSec)}`
+                    : planet.isHomeworld
+                      ? 'Сесть на родную планету (База / Нанять отряд)'
+                      : `Высадиться: ${planetTemplateMeta.name} (${planetTemplateMeta.biomeLabel})`}
+              </span>
+              {planetClearBadge && !isDescending && (
+                <span
+                  data-testid="landing-clear-badge"
+                  className={`text-[10px] font-semibold mt-0.5 ${
+                    isQuestOnCooldown ? 'text-[#F5C242]' : 'text-[#FFF1C2]'
+                  }`}
+                >
+                  {planetClearBadge}
+                </span>
+              )}
             </span>
           </button>
         </div>

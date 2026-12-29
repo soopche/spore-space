@@ -10,12 +10,14 @@ import {
   Thermometer,
   Wind,
   Users,
+  Utensils,
 } from 'lucide-react';
 import {
   ATMO_GUN_LEVELS,
   BOOSTER_LEVELS,
   CREW_BAY_LEVELS,
   EconomyCost,
+  FOOD_BAY_LEVELS,
   FUEL_TANK_LEVELS,
   LASER_LEVELS,
   MISSILE_LEVELS,
@@ -29,6 +31,7 @@ import {
   THERMO_GUN_LEVELS,
   canAffordCost,
   getShipCrewCapacity,
+  getShipFoodCharges,
 } from '../core/spaceEconomy';
 import { spaceAudio } from '../core/audioEngine';
 
@@ -45,6 +48,7 @@ interface EquipmentShopPanelProps {
   onUpgradeThermoGun: () => void;
   onUpgradeAtmoGun: () => void;
   onUpgradeCrewBay: () => void;
+  onUpgradeFoodBay: () => void;
   compact?: boolean;
 }
 
@@ -104,6 +108,7 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
   onUpgradeThermoGun,
   onUpgradeAtmoGun,
   onUpgradeCrewBay,
+  onUpgradeFoodBay,
   compact = false,
 }) => {
   const crewBayLvl = Math.max(1, Math.min(4, tech.crewBayLevel ?? 1));
@@ -112,6 +117,14 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
   const crewCapacity = getShipCrewCapacity(crewBayLvl);
   const canBuyCrewBay = nextCrewBay?.upgradeCost
     ? canAffordCost(money, resources, nextCrewBay.upgradeCost)
+    : false;
+
+  const foodBayLvl = Math.max(1, Math.min(3, tech.foodBayLevel ?? 1));
+  const curFoodBay = FOOD_BAY_LEVELS[foodBayLvl] ?? FOOD_BAY_LEVELS[1];
+  const nextFoodBay = foodBayLvl < 3 ? FOOD_BAY_LEVELS[foodBayLvl + 1] : null;
+  const foodCharges = getShipFoodCharges(foodBayLvl);
+  const canBuyFoodBay = nextFoodBay?.upgradeCost
+    ? canAffordCost(money, resources, nextFoodBay.upgradeCost)
     : false;
 
   const curFuel = FUEL_TANK_LEVELS[tech.fuelTankLevel] ?? FUEL_TANK_LEVELS[1];
@@ -326,6 +339,57 @@ export const EquipmentShopPanel: React.FC<EquipmentShopPanelProps> = ({
             <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
               <CheckCircle2 className="w-3.5 h-3.5" />
               <span>Максимальный отсек десанта (6/6 мест)!</span>
+            </div>
+          )}
+        </div>
+
+        {/* Отсек припасов / Еда на высадку (Ур. 1..3 -> 1..3 порции еды) */}
+        <div
+          data-testid="shop-food-bay-card"
+          className="rounded-xl bg-[#122230] border border-[#F5C242]/45 p-2.5 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Utensils className="w-4 h-4 text-[#F5C242] shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs text-[#EAF4FA] truncate">
+                  Припасы десанта: {foodCharges}/3 еды
+                </div>
+                <div className="text-[10px] text-[#8DAAC0] hud-num">
+                  {curFoodBay.name} · {foodCharges} {foodCharges === 1 ? 'порция' : 'порции'} на высадку
+                </div>
+              </div>
+            </div>
+            <span className="hud-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-[#2A2212] text-[#F5C242] border border-[#F5C242]/50 shrink-0">
+              Ур.{foodBayLvl}/3
+            </span>
+          </div>
+
+          {nextFoodBay && nextFoodBay.upgradeCost ? (
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+              <div className="min-w-0">
+                <div className="text-[10px] text-[#A8C4D8]">
+                  След.: {nextFoodBay.name} ({nextFoodBay.charges} порции еды)
+                </div>
+                <PriceRow cost={nextFoodBay.upgradeCost} money={money} resources={resources} />
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-food-bay-btn"
+                disabled={!canBuyFoodBay}
+                onClick={() => {
+                  spaceAudio.playVictory();
+                  onUpgradeFoodBay();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[11px] shrink-0 cursor-pointer"
+              >
+                Улучшить
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[11px] text-[#54B878] font-semibold pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Максимальный запас припасов (3/3 еды)!</span>
             </div>
           )}
         </div>

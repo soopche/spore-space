@@ -21,6 +21,7 @@ import {
   BOOSTER_LEVELS,
   CREW_BAY_LEVELS,
   DNA_PER_MONEY,
+  FOOD_BAY_LEVELS,
   FUEL_TANK_LEVELS,
   LASER_LEVELS,
   MISSILE_LEVELS,
@@ -570,6 +571,33 @@ export default function App() {
         resources: paid.nextResources,
         shipConfig: { ...prev.shipConfig, crewBayLevel: nextSpec.level },
         tech: { ...prev.tech, crewBayLevel: nextSpec.level },
+      };
+    });
+  }, [notify]);
+
+  const handleUpgradeFoodBay = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const curLvl = Math.max(1, Math.min(3, prev.tech.foodBayLevel ?? 1));
+      if (curLvl >= 3) return prev;
+      const nextSpec = FOOD_BAY_LEVELS[curLvl + 1];
+      if (!nextSpec?.upgradeCost) return prev;
+      const paid = spendCost(prev.money, prev.resources, nextSpec.upgradeCost);
+      if (!paid) {
+        notify('Недостаточно Денег или ресурсов для улучшения Отсека припасов.');
+        return prev;
+      }
+      notify(
+        `Установлен ${nextSpec.name}: запас еды на высадку — ${nextSpec.charges}/3 порции!`,
+        5500,
+      );
+      return {
+        ...prev,
+        money: paid.nextMoney,
+        credits: paid.nextMoney,
+        resources: paid.nextResources,
+        shipConfig: { ...prev.shipConfig, foodBayLevel: nextSpec.level },
+        tech: { ...prev.tech, foodBayLevel: nextSpec.level },
       };
     });
   }, [notify]);
@@ -1428,6 +1456,7 @@ export default function App() {
               onUpgradeThermoGun={handleUpgradeThermoGun}
               onUpgradeAtmoGun={handleUpgradeAtmoGun}
               onUpgradeCrewBay={handleUpgradeCrewBay}
+              onUpgradeFoodBay={handleUpgradeFoodBay}
               onOpenDnaConverter={() => setShowDnaModal(true)}
               onLaunchToSpace={() => setMode('planet_flight')}
             />
@@ -1599,6 +1628,7 @@ export default function App() {
                     onUpgradeThermoGun={handleUpgradeThermoGun}
                     onUpgradeAtmoGun={handleUpgradeAtmoGun}
                     onUpgradeCrewBay={handleUpgradeCrewBay}
+                    onUpgradeFoodBay={handleUpgradeFoodBay}
                   />
                 </div>
               </div>

@@ -52,6 +52,7 @@ export interface ShipTechLevels {
   thermoGunLevel: number; // 0..4 (0 = не куплена!)
   atmoGunLevel: number; // 0..4 (0 = не куплена!)
   crewBayLevel: number; // 1..4 (3 / 4 / 5 / 6 бойцов в отряде)
+  foodBayLevel: number; // 1..3 (1 / 2 / 3 порции еды на высадку)
 }
 
 export const RESOURCE_TYPES: ResourceType[] = ['red', 'blue', 'green', 'purple'];
@@ -156,6 +157,7 @@ export function createStarterTech(): ShipTechLevels {
     thermoGunLevel: 0,
     atmoGunLevel: 0,
     crewBayLevel: 1,
+    foodBayLevel: 1,
   };
 }
 
@@ -169,6 +171,7 @@ export function normalizeTech(raw: Partial<ShipTechLevels> | undefined): ShipTec
     thermoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.thermoGunLevel ?? 0)))),
     atmoGunLevel: Math.max(0, Math.min(4, Math.floor(Number(raw.atmoGunLevel ?? 0)))),
     crewBayLevel: Math.max(1, Math.min(4, Math.floor(Number(raw.crewBayLevel ?? 1)))),
+    foodBayLevel: Math.max(1, Math.min(3, Math.floor(Number(raw.foodBayLevel ?? 1)))),
   };
 }
 
@@ -564,6 +567,52 @@ export const CREW_BAY_LEVELS: Record<number, CrewBayLevelSpec> = {
 export function getCrewBaySpec(level: number): CrewBayLevelSpec {
   const clamped = Math.max(1, Math.min(4, Math.floor(level || 1)));
   return CREW_BAY_LEVELS[clamped];
+}
+
+// ============================================================================
+// ОТСЕК ПРИПАСОВ / ЕДА НА ВЫСАДКУ (Ур. 1..3 -> 1 / 2 / 3 порции еды)
+// ============================================================================
+
+export function getShipFoodCharges(level = 1): number {
+  const lvl = Math.floor(Number(level || 1));
+  return Math.min(3, Math.max(1, lvl));
+}
+
+export interface FoodBayLevelSpec {
+  level: number;
+  name: string;
+  charges: number; // 1 / 2 / 3 порции еды
+  desc: string;
+  upgradeCost: EconomyCost | null;
+}
+
+export const FOOD_BAY_LEVELS: Record<number, FoodBayLevelSpec> = {
+  1: {
+    level: 1,
+    name: 'Отсек припасов МК-I',
+    charges: 1,
+    desc: 'Базовый полевой паёк — 1 порция еды на высадку отряда',
+    upgradeCost: null,
+  },
+  2: {
+    level: 2,
+    name: 'Отсек припасов МК-II',
+    charges: 2,
+    desc: 'Био-контейнеры питания — 2 порции еды на высадку отряда',
+    upgradeCost: { money: 700, resources: { green: 4, blue: 2, red: 1 } },
+  },
+  3: {
+    level: 3,
+    name: 'Отсек припасов «Провиант» МК-III',
+    charges: 3,
+    desc: 'Автономный пищеблок десанта — максимум 3 порции еды на высадку',
+    upgradeCost: { money: 1650, resources: { green: 8, blue: 4, red: 3, purple: 2 } },
+  },
+};
+
+export function getFoodBaySpec(level: number): FoodBayLevelSpec {
+  const clamped = Math.max(1, Math.min(3, Math.floor(level || 1)));
+  return FOOD_BAY_LEVELS[clamped];
 }
 
 /** Стоимость полной дозаправки на орбите нейтрала, союзника или своей колонии */

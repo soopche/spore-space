@@ -19,6 +19,7 @@ import {
   decodeBase64UrlUtf8,
   encodeBase64UrlUtf8,
   formatCooldownShort,
+  formatPlanetClearBadge,
   getPlanetQuestCooldownRemainingSec,
   getShipBuildBudget,
   grantShipProgress,
@@ -41,6 +42,7 @@ import {
 import {
   CREW_BAY_LEVELS,
   DNA_PER_MONEY,
+  FOOD_BAY_LEVELS,
   INITIAL_SPACE_MONEY,
   MISSILE_LEVELS,
   advanceGalaxyProduction,
@@ -50,6 +52,7 @@ import {
   getFuelTankCapacity,
   getRefuelCost,
   getShipCrewCapacity,
+  getShipFoodCharges,
   getShipModuleUnlockCost,
   harvestPlanetStorage,
   spendCost,
@@ -1423,4 +1426,150 @@ test('5-min planet quest cooldown, Ocean biome (~20%), and all 12 Stage 4 planet
     .flatMap((s) => s.planets)
     .find((p) => p.id === oceanTarget.id);
   assert.ok(bootOceanPl && getPlanetQuestCooldownRemainingSec(bootOceanPl) > 290);
+});
+
+test('Food Bay progression (1..3), planet clearCount on fresh victory only, legacy migration, and Stage 4 #mission= foodCharges & clearCount', () => {
+  // 1. Характеристики и цены Отсека припасов (Ур. 1 -> 2 -> 3)
+  assert.equal(getShipFoodCharges(1), 1);
+  assert.equal(getShipFoodCharges(2), 2);
+  assert.equal(getShipFoodCharges(3), 3);
+  assert.equal(getShipFoodCharges(99), 3);
+  assert.equal(getShipFoodCharges(0), 1);
+
+  assert.equal(FOOD_BAY_LEVELS[1].charges, 1);
+  assert.equal(FOOD_BAY_LEVELS[1].upgradeCost, null);
+  assert.ok(FOOD_BAY_LEVELS[2].upgradeCost && FOOD_BAY_LEVELS[2].upgradeCost.money > 0);
+  assert.ok((FOOD_BAY_LEVELS[2].upgradeCost!.resources.green ?? 0) > 0, 'Lv2 must require Green Bionectar');
+  assert.ok(
+    FOOD_BAY_LEVELS[3].upgradeCost!.money > FOOD_BAY_LEVELS[2].upgradeCost!.money,
+    'Lv3 must cost more money than Lv2',
+  );
+  assert.ok(
+    (FOOD_BAY_LEVELS[3].upgradeCost!.resources.green ?? 0) >
+      (FOOD_BAY_LEVELS[2].upgradeCost!.resources.green ?? 0),
+    'Lv3 must cost more Green Bionectar than Lv2',
+  );
+
+  // 2. Миграция старых сохранений без foodBayLevel и clearCount ставит дефолты 1 и 0
+  const fresh = createDefaultTestSave();
+  const legacyRaw = JSON.parse(JSON.stringify(fresh)) as Record<string, unknown>;
+  delete (legacyRaw.tech as Record<string, unknown>).foodBayLevel;
+  delete (legacyRaw.shipConfig as Record<string, unknown>).foodBayLevel;
+  for (const sys of legacyRaw.galaxy as Array<{ planets: Array<Record<string, unknown>> }>) {
+    for (const pl of sys.planets) {
+      delete pl.clearCount;
+    }
+  }
+  const migrated = migrateSpaceSave(legacyRaw);
+  assert.ok(migrated);
+  assert.equal(migrated.tech.foodBayLevel, 1);
+  assert.equal(migrated.shipConfig.foodBayLevel, 1);
+  assert.ok(migrated.galaxy.flatMap((s) => s.planets).every((p) => p.clearCount === 0));
+
+  // 3. Форматирование бейджа прохождений планеты
+  assert.equal(formatPlanetClearBadge(0), null);
+  assert.equal(formatPlanetClearBadge(undefined), null);
+  assert.equal(formatPlanetClearBadge(1), 'Пройдено: 1 раз • Усиленная охрана');
+  assert.equal(formatPlanetClearBadge(2), 'Пройдено: 2 раза • Усиленная охрана');
+  assert.equal(formatPlanetClearBadge(5), 'Пройдено: 5 раз • Усиленная охрана');
+
+  // 4. clearCount увеличивается СТРОГО на свежей победе (status === 'victory'), никогда при дубле / поражении / эвакуации / home_resupply
+  const targetPlanet = migrated.galaxy[0].planets[2];
+  const win1 = applyAdventureResultToSave(migrated, {
+    missionInstanceId: 'clear_win_001',
+    planetId: targetPlanet.id,
+    status: 'victory',
+    xpGained: 150,
+    dnaLoot: 40,
+    creditsLoot: 300,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: migrated.squad,
+  });
+  assert.equal(win1.applied, true);
+  assert.equal(win1.nextSave.galaxy[0].planets[2].clearCount, 1);
+
+  // Дубликат того же missionInstanceId не увеличивает clearCount
+  const dupWin1 = applyAdventureResultToSave(win1.nextSave, {
+    missionInstanceId: 'clear_win_001',
+    planetId: targetPlanet.id,
+    status: 'victory',
+    xpGained: 150,
+    dnaLoot: 40,
+    creditsLoot: 300,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: migrated.squad,
+  });
+  assert.equal(dupWin1.applied, false);
+  assert.equal(dupWin1.nextSave.galaxy[0].planets[2].clearCount, 1);
+
+  // Поражение и эвакуация не увеличивают clearCount
+  const afterDefeat = applyAdventureResultToSave(win1.nextSave, {
+    missionInstanceId: 'clear_def_002',
+    planetId: targetPlanet.id,
+    status: 'defeat',
+    xpGained: 50,
+    dnaLoot: 0,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: migrated.squad,
+  });
+  assert.equal(afterDefeat.nextSave.galaxy[0].planets[2].clearCount, 1);
+
+  const afterEvac = applyAdventureResultToSave(afterDefeat.nextSave, {
+    missionInstanceId: 'clear_evac_003',
+    planetId: targetPlanet.id,
+    status: 'evacuated',
+    xpGained: 30,
+    dnaLoot: 0,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: migrated.squad,
+  });
+  assert.equal(afterEvac.nextSave.galaxy[0].planets[2].clearCount, 1);
+
+  // Вторая победа через bootstrapSpaceState() увеличивает clearCount 1 -> 2
+  resetBootstrapCacheForTests();
+  const bootWin2 = bootstrapSpaceState({
+    hash: `#result=${encodeBase64UrlUtf8({
+      missionInstanceId: 'clear_win_004',
+      planetId: targetPlanet.id,
+      status: 'victory',
+      xpGained: 200,
+      dnaLoot: 60,
+      creditsLoot: 450,
+      relics: [],
+      capturedCreatures: [],
+      planetConquered: true,
+      squadSurvivors: afterEvac.nextSave.squad,
+    })}`,
+    search: '',
+    existingSave: afterEvac.nextSave,
+    skipBrowserSideEffects: true,
+  });
+  const clearedTwicePlanet = bootWin2.save.galaxy[0].planets[2];
+  assert.equal(clearedTwicePlanet.clearCount, 2);
+
+  // 5. Билет #mission= (mode: 'adventure') передаёт foodCharges (1..3) и clearCount
+  const upgradedSave = {
+    ...bootWin2.save,
+    tech: { ...bootWin2.save.tech, foodBayLevel: 3 },
+    shipConfig: { ...bootWin2.save.shipConfig, foodBayLevel: 3 },
+  };
+  const advMission = buildAdventureMission(
+    upgradedSave,
+    clearedTwicePlanet,
+    'https://spore-space.vercel.app',
+  );
+  assert.equal(advMission.mode, 'adventure');
+  assert.equal(advMission.foodCharges, 3);
+  assert.equal(advMission.clearCount, 2);
+  assert.equal(advMission.planetTemplateId, clearedTwicePlanet.planetTemplateId);
 });
