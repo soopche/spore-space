@@ -51,12 +51,19 @@ import {
   convertStage2DnaToMoney,
   getColonyMiningIntervalSec,
   getEcosystemMiningBonusSec,
+  getEffectiveCrewCapacity,
   getFuelTankCapacity,
+  getRelicSellPrice,
   getRefuelCost,
   getShipCrewCapacity,
   getShipFoodCharges,
   getShipModuleUnlockCost,
+  getShipPartBuyPrice,
+  groupRelics,
   harvestPlanetStorage,
+  sellAllRelics,
+  sellDuplicateRelics,
+  sellOneRelic,
   spendCost,
 } from './spaceEconomy';
 import {
@@ -84,9 +91,21 @@ import {
   buildStage2MissionUrl,
   createDefaultTestSave,
   migrateSpaceSave,
+  parseCoopParamsFromUrl,
   parseIncomingHash,
   resetBootstrapCacheForTests,
 } from './missionBridge';
+import {
+  COOP_BROKER_FALLBACK_TIMEOUT_MS,
+  COOP_MAX_PLAYERS,
+  COOP_PEER_TIMEOUT_MS,
+  buildCoopTopics,
+  electSpaceHost,
+  generateRoomCode,
+  isValidRoomCode,
+  normalizeRoomCode,
+  pruneStalePeers,
+} from '../multiplayer/spaceCoop';
 import {
   createInitialFlightState,
   normalToLatLon,
@@ -1695,4 +1714,317 @@ test('Exact Stage 4 reward accounting (1 modal, no hidden bonuses, F5 dedupe), F
   assert.equal(isNativeBrowserFullscreen(1920, 1000, 1920, 1080), false);
   assert.equal(isNativeBrowserFullscreen(1440, 900, 1920, 1080), false);
 });
+
+test('Relic deterministic pricing (60 or 100), stacking, and selling one / duplicates / all', () => {
+  const sampleRelics = [
+    'Крио-Сердце Ледника',
+    'Крио-Сердце Ледника',
+    'Крио-Сердце Ледника',
+    'Осколок Коралла',
+    'Осколок Коралла',
+    'Древний Кристалл',
+  ];
+
+  // 1. Детерминированная цена: строго 60 или 100 и одинакова при повторном вызове
+  for (const name of sampleRelics) {
+    const p1 = getRelicSellPrice(name);
+    const p2 = getRelicSellPrice(name);
+    assert.equal(p1, p2);
+    assert.ok(p1 === 60 || p1 === 100, `relic price must be 60 or 100, got ${p1}`);
+  }
+
+  // 2. Группировка в стаки с подсчётом дублей и стоимости
+  const stacks = groupRelics(sampleRelics);
+  assert.equal(stacks.length, 3);
+  assert.equal(stacks[0].name, 'Крио-Сердце Ледника');
+  assert.equal(stacks[0].count, 3);
+  assert.equal(stacks[0].duplicateCount, 2);
+  assert.equal(stacks[0].duplicateValue, 2 * stacks[0].unitPrice);
+  assert.equal(stacks[1].name, 'Осколок Коралла');
+  assert.equal(stacks[1].count, 2);
+  assert.equal(stacks[2].name, 'Древний Кристалл');
+  assert.equal(stacks[2].count, 1);
+  assert.equal(stacks[2].duplicateCount, 0);
+
+  // 3. Продажа 1 экземпляра уменьшает стак на 1 и начисляет ровно unitPrice
+  const soldOne = sellOneRelic(sampleRelics, 'Крио-Сердце Ледника');
+  assert.equal(soldOne.soldCount, 1);
+  assert.equal(soldOne.moneyGained, stacks[0].unitPrice);
+  assert.equal(soldOne.nextRelics.length, 5);
+  assert.equal(groupRelics(soldOne.nextRelics)[0].count, 2);
+
+  // 4. Продажа дублей оставляет строго по 1 экземпляру каждого вида для коллекции
+  const soldDups = sellDuplicateRelics(sampleRelics);
+  assert.equal(soldDups.soldCount, 3);
+  assert.deepEqual(soldDups.nextRelics, [
+    'Крио-Сердце Ледника',
+    'Осколок Коралла',
+    'Древний Кристалл',
+  ]);
+  assert.equal(
+    soldDups.moneyGained,
+    stacks[0].duplicateValue + stacks[1].duplicateValue + stacks[2].duplicateValue,
+  );
+
+  // Повторная продажа дублей при уникальной коллекции ничего не меняет
+  const soldDupsAgain = sellDuplicateRelics(soldDups.nextRelics);
+  assert.equal(soldDupsAgain.soldCount, 0);
+  assert.equal(soldDupsAgain.moneyGained, 0);
+  assert.equal(soldDupsAgain.nextRelics.length, 3);
+
+  // 5. Продажа всех реликвий очищает коллекцию и начисляет полную сумму
+  const soldAll = sellAllRelics(sampleRelics);
+  assert.equal(soldAll.soldCount, 6);
+  assert.equal(soldAll.nextRelics.length, 0);
+  assert.equal(
+    soldAll.moneyGained,
+    stacks.reduce((acc, s) => acc + s.totalValue, 0),
+  );
+});
+
+test('ShipBuilder one-time Money-only part purchase pricing (Tier 1 free, Tier 2/3 Money only)', () => {
+  const tier1Weapon = SHIP_WEAPONS.find((w) => w.tier === 1)!;
+  const tier2Weapon = SHIP_WEAPONS.find((w) => w.tier === 2)!;
+  const tier3Weapon = SHIP_WEAPONS.find((w) => w.tier === 3)!;
+
+  assert.equal(getShipPartBuyPrice('weapon', tier1Weapon), 0);
+  assert.ok(getShipPartBuyPrice('weapon', tier2Weapon) > 0);
+  assert.ok(getShipPartBuyPrice('weapon', tier3Weapon) > getShipPartBuyPrice('weapon', tier2Weapon));
+
+  const tier1Tank = SHIP_FUEL_TANKS.find((t) => t.tier === 1)!;
+  const tier2Tank = SHIP_FUEL_TANKS.find((t) => t.tier === 2)!;
+  const tier3Gun = SHIP_TERRAFORM_GUNS.find((g) => g.tier === 3)!;
+  assert.equal(getShipPartBuyPrice('fuelTank', tier1Tank), 0);
+  assert.ok(getShipPartBuyPrice('fuelTank', tier2Tank) > 0);
+  assert.ok(getShipPartBuyPrice('terraformGun', tier3Gun) > 0);
+});
+
+test('Co-op Stage 2 alignment: 10-99 room codes, artur-spore-space-coop-v1 topics, electSpaceHost, crew cap 1..3, and JSON bridge', () => {
+  // 1. Эффективный лимит отряда: соло 3..6, кооп 1..3
+  assert.equal(getEffectiveCrewCapacity(1, false), 3);
+  assert.equal(getEffectiveCrewCapacity(2, false), 4);
+  assert.equal(getEffectiveCrewCapacity(3, false), 5);
+  assert.equal(getEffectiveCrewCapacity(4, false), 6);
+
+  assert.equal(getEffectiveCrewCapacity(1, true), 1);
+  assert.equal(getEffectiveCrewCapacity(2, true), 2);
+  assert.equal(getEffectiveCrewCapacity(3, true), 3);
+  assert.equal(getEffectiveCrewCapacity(4, true), 3);
+
+  // 2. Коды комнат строго 10–99, максимум 4 игрока, таймаут фоллбэка брокера 5 сек, топики Сайта 2
+  assert.equal(COOP_MAX_PLAYERS, 4);
+  assert.equal(COOP_BROKER_FALLBACK_TIMEOUT_MS, 5000);
+  for (let i = 0; i < 40; i++) {
+    const code = generateRoomCode();
+    assert.match(code, /^[1-9][0-9]$/);
+    assert.equal(isValidRoomCode(code), true);
+  }
+  assert.equal(normalizeRoomCode(' #42ab '), '42');
+  assert.equal(isValidRoomCode('10'), true);
+  assert.equal(isValidRoomCode('99'), true);
+  assert.equal(isValidRoomCode('09'), false);
+  assert.equal(isValidRoomCode('00'), false);
+  assert.equal(isValidRoomCode('5'), false);
+  assert.equal(isValidRoomCode('ABCD'), false);
+
+  const topics = buildCoopTopics('42');
+  assert.deepEqual(topics, {
+    presence: 'artur-spore-space-coop-v1/room/42/presence',
+    state: 'artur-spore-space-coop-v1/room/42/state',
+    events: 'artur-spore-space-coop-v1/room/42/events',
+    snapshot: 'artur-spore-space-coop-v1/room/42/snapshot',
+  });
+
+  // 3. Динамический выбор хоста (electSpaceHost): preferHost -> min joinedAt -> peerId
+  const peerHost = { peerId: 'p_host', joinedAt: 2000, preferHost: true };
+  const peerEarlyClient = { peerId: 'p_a', joinedAt: 1000, preferHost: false };
+  const peerLaterClient = { peerId: 'p_b', joinedAt: 1500, preferHost: false };
+  const peerTieJoinedA = { peerId: 'p_c', joinedAt: 1500, preferHost: false };
+
+  // preferHost побеждает даже при более позднем joinedAt
+  assert.equal(electSpaceHost([peerEarlyClient, peerHost, peerLaterClient]), 'p_host');
+  // Если хост улетел на Сайт 2/4 или вышел — мгновенно выбирается самый ранний оставшийся игрок
+  assert.equal(electSpaceHost([peerLaterClient, peerEarlyClient]), 'p_a');
+  // При равном preferHost и joinedAt побеждает меньший peerId
+  assert.equal(electSpaceHost([peerTieJoinedA, peerLaterClient]), 'p_b');
+  assert.equal(electSpaceHost([]), null);
+
+  // 4. Таймаут отключения пиров (8 секунд)
+  const now = 1_700_000_020_000;
+  const peers = {
+    self: {
+      peerId: 'self',
+      playerName: 'Капитан',
+      joinedAt: 1000,
+      preferHost: true,
+      role: 'host' as const,
+      location: 'Орбита',
+      mode: 'planet_flight' as const,
+      lastSeen: now - 30_000,
+      isSelf: true,
+    },
+    fresh: {
+      peerId: 'fresh',
+      playerName: 'Штурман',
+      joinedAt: 2000,
+      preferHost: false,
+      role: 'client' as const,
+      location: 'Орбита',
+      mode: 'planet_flight' as const,
+      lastSeen: now - 4000,
+      isSelf: false,
+    },
+    stale: {
+      peerId: 'stale',
+      playerName: 'Отключённый',
+      joinedAt: 3000,
+      preferHost: false,
+      role: 'client' as const,
+      location: 'Орбита',
+      mode: 'planet_flight' as const,
+      lastSeen: now - COOP_PEER_TIMEOUT_MS - 100,
+      isSelf: false,
+    },
+  };
+  const pruned = pruneStalePeers(peers, now);
+  assert.ok(pruned.self, 'self peer must never be pruned');
+  assert.ok(pruned.fresh, 'fresh peer (<8s) must stay');
+  assert.equal(pruned.stale, undefined, 'stale peer (>=8s) must be pruned');
+
+  // 5. Точная стыковка Base64Url-JSON #dna= из Сайта 2 (room: '42', isHost: true, playerName: 'Артур')
+  const existing = createDefaultTestSave();
+  existing.stage2DnaReserve = 42;
+  existing.tech.crewBayLevel = 4; // В соло 6 мест, в коопе должно показываться 3
+  existing.shipConfig.crewBayLevel = 4;
+
+  const stage2Payload: Stage2ToSpacePayload = {
+    source: 'evo_shore_stage2',
+    version: 1,
+    species: existing.species,
+    diet: existing.diet,
+    appearance: existing.appearance,
+    heroLevel: 15,
+    stats: existing.stats,
+    dnaPoints: 1500,
+    absoluteDna: 1500,
+    eraIndex: 6,
+    squad: existing.squad,
+    room: '42',
+    isHost: true,
+    playerName: 'Артур',
+  };
+  const bootStage2Json = bootstrapSpaceState({
+    hash: `#dna=${encodeBase64UrlUtf8(stage2Payload)}`,
+    search: '',
+    existingSave: existing,
+    existingCoopSession: null,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootStage2Json.initialScreen, 'playing');
+  assert.equal(bootStage2Json.save.stage2DnaReserve, 1500);
+  assert.deepEqual(bootStage2Json.initialCoopSession, {
+    roomCode: '42',
+    role: 'host',
+    playerName: 'Артур',
+  });
+  // Сохранение личного уровня отсека (4) не портится, а в тосте указан кооп-лимит 3
+  assert.equal(bootStage2Json.save.tech.crewBayLevel, 4);
+  assert.ok(bootStage2Json.initialToast?.message.includes('/3'));
+
+  // 6. Возврат #result= с полями Сайта 2 (room: '77', isHost: false, playerName: 'Штурман')
+  const resultEncoded = encodeBase64UrlUtf8({
+    missionInstanceId: 'home_coop_1',
+    planetId: '',
+    status: 'home_resupply',
+    xpGained: 0,
+    dnaLoot: 0,
+    absoluteDna: 980,
+    creditsLoot: 0,
+    relics: [],
+    capturedCreatures: [],
+    planetConquered: false,
+    squadSurvivors: existing.squad,
+    room: '77',
+    isHost: false,
+    playerName: 'Штурман',
+  });
+  const bootFromResult = bootstrapSpaceState({
+    hash: `#result=${resultEncoded}`,
+    search: '',
+    existingSave: existing,
+    existingCoopSession: null,
+    skipBrowserSideEffects: true,
+  });
+  assert.equal(bootFromResult.save.stage2DnaReserve, 980);
+  assert.deepEqual(bootFromResult.initialCoopSession, {
+    roomCode: '77',
+    role: 'client',
+    playerName: 'Штурман',
+  });
+
+  // Восстановление из sessionStorage и парсер query/hash coopRoom с 2-значным кодом
+  const parsedCoop = parseCoopParamsFromUrl('#dna=1500&coopRoom=88&coopRole=host&coopName=%D0%9F%D0%B8%D0%BB%D0%BE%D1%82');
+  assert.deepEqual(parsedCoop, { roomCode: '88', role: 'host', playerName: 'Пилот' });
+
+  const bootFromSession = bootstrapSpaceState({
+    hash: '',
+    search: '?autostart=1',
+    existingSave: existing,
+    existingCoopSession: { roomCode: '55', role: 'host', playerName: 'Командир' },
+    skipBrowserSideEffects: true,
+  });
+  assert.deepEqual(bootFromSession.initialCoopSession, {
+    roomCode: '55',
+    role: 'host',
+    playerName: 'Командир',
+  });
+
+  // 7. Исходящий #mission= (home_visit на Сайт 2 и adventure на Сайт 4): room/isHost/playerName + shipCrewCapacity
+  const homePlanet = existing.galaxy[0].planets[0];
+  const foreignPlanet = existing.galaxy[0].planets[1];
+
+  // Соло-вылет всегда шлёт room: null, isHost: false и соло-вместимость 6
+  existing.room = '99'; // Даже если в старом сейве лежала комната, в соло она НЕ протекает!
+  existing.isHost = true;
+  const soloHomeMission = buildHomeVisitMission(
+    existing,
+    homePlanet,
+    'https://spore-space.vercel.app',
+  );
+  assert.equal(soloHomeMission.shipCrewCapacity, 6);
+  assert.equal(soloHomeMission.room, null);
+  assert.equal(soloHomeMission.isHost, false);
+  assert.equal(soloHomeMission.coop, undefined);
+
+  const coopSession = { roomCode: '42', role: 'host' as const, playerName: 'Артур' };
+  const coopHomeMission = buildHomeVisitMission(
+    existing,
+    homePlanet,
+    'https://spore-space.vercel.app',
+    coopSession,
+  );
+  assert.equal(coopHomeMission.shipCrewCapacity, 3);
+  assert.equal(coopHomeMission.room, '42');
+  assert.equal(coopHomeMission.isHost, true);
+  assert.equal(coopHomeMission.playerName, 'Артур');
+
+  // С уровнем отсека 1 в коопе на Сайт 4 передаётся shipCrewCapacity: 1 и room: '42'
+  existing.tech.crewBayLevel = 1;
+  existing.shipConfig.crewBayLevel = 1;
+  const coopAdvMissionLvl1 = buildAdventureMission(
+    existing,
+    foreignPlanet,
+    'https://spore-space.vercel.app',
+    coopSession,
+  );
+  assert.equal(coopAdvMissionLvl1.shipCrewCapacity, 1);
+  assert.equal(coopAdvMissionLvl1.squad.length, 1);
+  assert.equal(coopAdvMissionLvl1.room, '42');
+  assert.equal(coopAdvMissionLvl1.isHost, true);
+  assert.equal(coopAdvMissionLvl1.playerName, 'Артур');
+});
+
+
+
+
 

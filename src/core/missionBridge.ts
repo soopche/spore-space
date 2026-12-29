@@ -1,5 +1,6 @@
 import {
   AdventureToSpaceResult,
+  CoopSessionInfo,
   PlanetData,
   PlanetSizeClass,
   SpaceGameMode,
@@ -24,9 +25,9 @@ import {
   createStarterResources,
   createStarterTech,
   getColonyStorageCap,
+  getEffectiveCrewCapacity,
   getFuelTankCapacity,
   getPlanetResourceType,
-  getShipCrewCapacity,
   normalizeInventory,
   normalizeResources,
   normalizeTech,
@@ -39,6 +40,14 @@ import {
   normalizeFactionRelations,
   syncGalaxyOwnersWithRelations,
 } from './spaceFactions';
+import {
+  isValidRoomCode,
+  loadCoopSession,
+  normalizeCoopRole,
+  normalizeRoomCode,
+  sanitizePilotName,
+  saveCoopSession,
+} from '../multiplayer/spaceCoop';
 
 export const STAGE2_HOME_URL = (
   ((import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_STAGE2_URL) ||
@@ -57,11 +66,12 @@ export const SPACE_SAVE_KEY = 'evo_space_save_v1';
 
 export type IncomingHashEvent =
   | { type: 'dna'; payload: Stage2ToSpacePayload }
+  | { type: 'dna_numeric'; dnaValue: number }
   | { type: 'result'; result: AdventureToSpaceResult }
   | { type: 'none' }
   | { type: 'error'; message: string };
 
-function extractParamFromSegment(raw: string, key: 'dna' | 'result'): string | null {
+function extractParamFromSegment(raw: string, key: string): string | null {
   if (!raw) return null;
   const trimmed = raw.startsWith('#') || raw.startsWith('?') ? raw.slice(1) : raw;
   if (!trimmed) return null;
@@ -84,15 +94,55 @@ function extractParamFromSegment(raw: string, key: 'dna' | 'result'): string | n
   return null;
 }
 
+export function parseCoopParamsFromUrl(rawHash: string, rawSearch = ''): CoopSessionInfo | null {
+  const rawRoom =
+    extractParamFromSegment(rawHash, 'coopRoom') ?? extractParamFromSegment(rawSearch, 'coopRoom');
+  const roomCode = normalizeRoomCode(rawRoom);
+  if (!isValidRoomCode(roomCode)) return null;
+
+  const rawRole =
+    extractParamFromSegment(rawHash, 'coopRole') ?? extractParamFromSegment(rawSearch, 'coopRole');
+  const rawName =
+    extractParamFromSegment(rawHash, 'coopName') ?? extractParamFromSegment(rawSearch, 'coopName');
+
+  return {
+    roomCode,
+    role: normalizeCoopRole(rawRole),
+    playerName: sanitizePilotName(rawName),
+  };
+}
+
+function normalizeCoopFromPayload(
+  coop?: Partial<CoopSessionInfo> | null,
+  legacyRoom?: string | null,
+  legacyIsHost?: boolean,
+  legacyPlayerName?: string | null,
+): CoopSessionInfo | null {
+  const candidateCode = normalizeRoomCode(coop?.roomCode ?? legacyRoom);
+  if (!isValidRoomCode(candidateCode)) return null;
+  return {
+    roomCode: candidateCode,
+    role: coop?.role ? normalizeCoopRole(coop.role) : legacyIsHost ? 'host' : 'client',
+    playerName: sanitizePilotName(coop?.playerName ?? legacyPlayerName),
+  };
+}
+
 export function parseIncomingHash(rawHash: string, rawSearch = ''): IncomingHashEvent {
   const dnaEncoded =
     extractParamFromSegment(rawHash, 'dna') ?? extractParamFromSegment(rawSearch, 'dna');
   if (dnaEncoded !== null) {
-    if (!dnaEncoded.trim()) {
+    const trimmedDna = dnaEncoded.trim();
+    if (!trimmedDna) {
       return { type: 'error', message: 'Ошибка синхронизации: пустой параметр #dna= из Игры 2.' };
     }
+    if (/^\d+$/.test(trimmedDna)) {
+      const parsedNum = Number(trimmedDna);
+      if (Number.isFinite(parsedNum) && parsedNum >= 0) {
+        return { type: 'dna_numeric', dnaValue: Math.max(0, Math.round(parsedNum)) };
+      }
+    }
     try {
-      const payload = decodeBase64UrlUtf8<Stage2ToSpacePayload>(dnaEncoded);
+      const payload = decodeBase64UrlUtf8<Stage2ToSpacePayload>(trimmedDna);
       if (!payload || typeof payload !== 'object') {
         return { type: 'error', message: 'Ошибка синхронизации: некорректный объект #dna= из Игры 2.' };
       }
@@ -163,6 +213,7 @@ export interface SpaceBootstrapResult {
   initialToast: SpaceBootstrapToast | null;
   initialMissionResultModal: { result: AdventureToSpaceResult; planetName: string } | null;
   initialSound: 'none' | 'build' | 'victory' | 'click';
+  initialCoopSession: CoopSessionInfo | null;
   source: 'dna' | 'home_resupply' | 'quest_result' | 'autostart' | 'error' | 'default';
 }
 
@@ -170,6 +221,7 @@ export interface SpaceBootstrapOverrides {
   hash?: string;
   search?: string;
   existingSave?: SpaceSaveState | null;
+  existingCoopSession?: CoopSessionInfo | null;
   skipBrowserSideEffects?: boolean;
 }
 
@@ -196,6 +248,34 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
     overrides?.existingSave !== undefined ? overrides.existingSave : loadSpaceSave();
   const skipBrowser = Boolean(overrides?.skipBrowserSideEffects);
   const incoming = parseIncomingHash(rawHash, rawSearch);
+  const urlCoopSession = parseCoopParamsFromUrl(rawHash, rawSearch);
+  const storedCoopSession =
+    overrides?.existingCoopSession !== undefined
+      ? overrides.existingCoopSession
+      : loadCoopSession();
+
+  let incomingPayloadCoop: CoopSessionInfo | null = null;
+  if (incoming.type === 'dna') {
+    incomingPayloadCoop = normalizeCoopFromPayload(
+      incoming.payload.coop,
+      incoming.payload.room,
+      incoming.payload.isHost,
+      incoming.payload.playerName,
+    );
+  } else if (incoming.type === 'result') {
+    incomingPayloadCoop = normalizeCoopFromPayload(
+      incoming.result.coop,
+      incoming.result.room,
+      incoming.result.isHost,
+      incoming.result.playerName,
+    );
+  }
+
+  const resolvedCoopSession = incomingPayloadCoop ?? urlCoopSession ?? storedCoopSession ?? null;
+  if (!skipBrowser && (incomingPayloadCoop || urlCoopSession) && resolvedCoopSession) {
+    saveCoopSession(resolvedCoopSession);
+  }
+  const isCoopBoot = Boolean(resolvedCoopSession);
 
   let boot: SpaceBootstrapResult;
 
@@ -208,19 +288,51 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
       saveSpaceSave(imported);
       clearUrlHash();
     }
-    const crewCap = getShipCrewCapacity(imported.tech.crewBayLevel);
+    const crewCap = getEffectiveCrewCapacity(imported.tech.crewBayLevel, isCoopBoot);
     boot = {
       save: imported,
       hasExistingSave: true,
       initialScreen: 'playing',
       initialMode: 'planet_flight',
       initialToast: {
-        message: `Синхронизация с родной планетой: ДНК = ${imported.stage2DnaReserve}, Десант = ${imported.squad.length}/${crewCap}`,
+        message: `Синхронизация с родной планетой: ДНК = ${imported.stage2DnaReserve}, Десант = ${Math.min(imported.squad.length, crewCap)}/${crewCap}`,
         tone: 'info',
         durationMs: 4000,
       },
       initialMissionResultModal: null,
       initialSound: 'build',
+      initialCoopSession: resolvedCoopSession,
+      source: 'dna',
+    };
+  } else if (incoming.type === 'dna_numeric') {
+    const baseSave = existing ?? createDefaultTestSave();
+    const strictDna = Math.max(0, Math.round(incoming.dnaValue));
+    const imported: SpaceSaveState = {
+      ...baseSave,
+      stage2DnaReserve: strictDna,
+      dnaPoints: strictDna,
+      room: resolvedCoopSession?.roomCode ?? baseSave.room ?? null,
+      isHost: resolvedCoopSession ? resolvedCoopSession.role === 'host' : baseSave.isHost,
+      playerName: resolvedCoopSession?.playerName ?? baseSave.playerName ?? null,
+    };
+    if (!skipBrowser) {
+      saveSpaceSave(imported);
+      clearUrlHash();
+    }
+    const crewCap = getEffectiveCrewCapacity(imported.tech.crewBayLevel, isCoopBoot);
+    boot = {
+      save: imported,
+      hasExistingSave: true,
+      initialScreen: 'playing',
+      initialMode: 'planet_flight',
+      initialToast: {
+        message: `Синхронизация с родной планетой: ДНК = ${imported.stage2DnaReserve}, Десант = ${Math.min(imported.squad.length, crewCap)}/${crewCap}`,
+        tone: 'info',
+        durationMs: 4000,
+      },
+      initialMissionResultModal: null,
+      initialSound: 'build',
+      initialCoopSession: resolvedCoopSession,
       source: 'dna',
     };
   } else if (incoming.type === 'result') {
@@ -230,7 +342,7 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
       saveSpaceSave(nextSave);
       clearUrlHash();
     }
-    const crewCap = getShipCrewCapacity(nextSave.tech.crewBayLevel);
+    const crewCap = getEffectiveCrewCapacity(nextSave.tech.crewBayLevel, isCoopBoot);
     if (incoming.result.status === 'home_resupply') {
       boot = {
         save: nextSave,
@@ -238,12 +350,13 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
         initialScreen: 'playing',
         initialMode: 'planet_flight',
         initialToast: {
-          message: `Синхронизация с родной планетой: ДНК = ${nextSave.stage2DnaReserve}, Десант = ${nextSave.squad.length}/${crewCap}`,
+          message: `Синхронизация с родной планетой: ДНК = ${nextSave.stage2DnaReserve}, Десант = ${Math.min(nextSave.squad.length, crewCap)}/${crewCap}`,
           tone: 'info',
           durationMs: 4000,
         },
         initialMissionResultModal: null,
         initialSound: applied ? 'build' : 'none',
+        initialCoopSession: resolvedCoopSession,
         source: 'home_resupply',
       };
     } else if (applied) {
@@ -268,6 +381,7 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
           planetName,
         },
         initialSound: isDefeat ? 'click' : 'victory',
+        initialCoopSession: resolvedCoopSession,
         source: 'quest_result',
       };
     } else {
@@ -283,6 +397,7 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
         },
         initialMissionResultModal: null,
         initialSound: 'none',
+        initialCoopSession: resolvedCoopSession,
         source: 'quest_result',
       };
     }
@@ -320,6 +435,7 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
         },
         initialMissionResultModal: null,
         initialSound: 'none',
+        initialCoopSession: resolvedCoopSession,
         source: 'error',
       };
     } else if (autostart) {
@@ -334,9 +450,13 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
         initialToast: null,
         initialMissionResultModal: null,
         initialSound: 'none',
+        initialCoopSession: resolvedCoopSession,
         source: 'autostart',
       };
     } else {
+      if (!skipBrowser && urlCoopSession) {
+        clearUrlHash();
+      }
       boot = {
         save: previewSave,
         hasExistingSave: Boolean(existing),
@@ -345,6 +465,7 @@ export function bootstrapSpaceState(overrides?: SpaceBootstrapOverrides): SpaceB
         initialToast: null,
         initialMissionResultModal: null,
         initialSound: 'none',
+        initialCoopSession: resolvedCoopSession,
         source: 'default',
       };
     }
@@ -706,16 +827,28 @@ export function buildHomeVisitMission(
   save: SpaceSaveState,
   planet: PlanetData,
   returnUrl: string,
+  coopSession?: CoopSessionInfo | null,
 ): SpaceToAdventureMission {
   const currentDna = Math.max(0, Math.round(save.stage2DnaReserve ?? 0));
-  const shipCrewCapacity = getShipCrewCapacity(
+  const activeCoop =
+    coopSession && isValidRoomCode(coopSession.roomCode)
+      ? {
+          roomCode: normalizeRoomCode(coopSession.roomCode),
+          role: normalizeCoopRole(coopSession.role),
+          playerName: sanitizePilotName(coopSession.playerName),
+        }
+      : null;
+  const shipCrewCapacity = getEffectiveCrewCapacity(
     save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+    Boolean(activeCoop),
   );
   const missionInstanceId = `home_${planet.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   console.log('[DNA-SYNC Stage3] send home_visit', {
     missionInstanceId,
     absoluteDna: currentDna,
     stage2DnaReserve: currentDna,
+    coop: activeCoop,
+    shipCrewCapacity,
   });
   return {
     mode: 'home_visit',
@@ -741,9 +874,10 @@ export function buildHomeVisitMission(
       heroPartsSnapshot: save.heroPartsSnapshot,
     },
     squad: save.squad.map((m) => ({ ...m })),
-    room: save.room ?? null,
-    isHost: save.isHost ?? false,
-    playerName: save.playerName ?? null,
+    coop: activeCoop ?? undefined,
+    room: activeCoop ? activeCoop.roomCode : null,
+    isHost: activeCoop ? activeCoop.role === 'host' : false,
+    playerName: activeCoop ? activeCoop.playerName : (save.playerName ?? null),
   };
 }
 
@@ -751,12 +885,22 @@ export function buildAdventureMission(
   save: SpaceSaveState,
   planet: PlanetData,
   returnUrl: string,
+  coopSession?: CoopSessionInfo | null,
 ): SpaceToAdventureMission {
   if (planet.isHomeworld) {
-    return buildHomeVisitMission(save, planet, returnUrl);
+    return buildHomeVisitMission(save, planet, returnUrl, coopSession);
   }
-  const shipCrewCapacity = getShipCrewCapacity(
+  const activeCoop =
+    coopSession && isValidRoomCode(coopSession.roomCode)
+      ? {
+          roomCode: normalizeRoomCode(coopSession.roomCode),
+          role: normalizeCoopRole(coopSession.role),
+          playerName: sanitizePilotName(coopSession.playerName),
+        }
+      : null;
+  const shipCrewCapacity = getEffectiveCrewCapacity(
     save.tech?.crewBayLevel ?? save.shipConfig?.crewBayLevel ?? 1,
+    Boolean(activeCoop),
   );
   const foodCharges = Math.min(
     3,
@@ -790,9 +934,10 @@ export function buildAdventureMission(
       heroPartsSnapshot: save.heroPartsSnapshot,
     },
     squad: deploySquad,
-    room: save.room ?? null,
-    isHost: save.isHost ?? false,
-    playerName: save.playerName ?? null,
+    coop: activeCoop ?? undefined,
+    room: activeCoop ? activeCoop.roomCode : null,
+    isHost: activeCoop ? activeCoop.role === 'host' : false,
+    playerName: activeCoop ? activeCoop.playerName : (save.playerName ?? null),
   };
 }
 

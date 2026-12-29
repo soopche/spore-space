@@ -2,24 +2,26 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
-  Rocket,
-  Shield,
-  Zap,
+  Box,
+  Check,
   Compass,
   Crosshair,
-  Package,
-  Palette,
-  RotateCcw,
-  Sliders,
-  AlertTriangle,
-  Sparkles,
-  Minus,
-  Plus,
-  Lock,
   Dna,
+  Flame,
+  Fuel,
+  Info,
+  Minus,
+  Palette,
+  Plus,
+  Rocket,
+  RotateCcw,
+  Settings,
+  Shield,
+  Sparkles,
   Users,
   Utensils,
-  CheckCircle2,
+  Wind,
+  Zap,
 } from 'lucide-react';
 import {
   CoreStats,
@@ -30,6 +32,7 @@ import {
   SHIP_FUEL_TANKS,
   SHIP_HULLS,
   SHIP_MISSILE_PODS,
+  SHIP_STAT_MAX,
   SHIP_TERRAFORM_GUNS,
   SHIP_WINGS,
   SHIP_WEAPONS,
@@ -37,28 +40,17 @@ import {
   ShipModuleOption,
   ShipPartScales,
   clamp,
-  computeCaptainBonuses,
-  computeModuleCost,
   computeShipStats,
-  createShipConfigFromAppearance,
-  getShipBuildBudget,
   getShipXpToNextLevel,
 } from '../core/spaceContract';
 import {
-  CREW_BAY_LEVELS,
-  FOOD_BAY_LEVELS,
-  RESOURCE_META,
-  RESOURCE_TYPES,
-  ResourceBag,
   ShipModuleCategory,
   ShipTechLevels,
-  ShopConsumableId,
   SpaceInventory,
-  canAffordCost,
+  getEffectiveCrewCapacity,
   getFuelTankCapacity,
-  getShipCrewCapacity,
   getShipFoodCharges,
-  getShipModuleUnlockCost,
+  getShipPartBuyPrice,
   makeModuleUnlockKey,
 } from '../core/spaceEconomy';
 import {
@@ -69,36 +61,25 @@ import {
 } from '../three/webglUtils';
 import { animateShipThrusters, buildSpaceshipMesh } from '../three/shipModel';
 import { spaceAudio } from '../core/audioEngine';
-import { EquipmentShopPanel } from './EquipmentShopPanel';
+import { ShipPartIcon } from './ShipPartIcon';
 
 interface ShipBuilderProps {
-  species: string;
   appearance: CreatureAppearance;
-  heroLevel: number;
   heroStats: CoreStats;
   shipLevel: number;
   shipXp: number;
-  shipBuildBonusPoints: number;
   shipConfig: ShipConfig;
   money: number;
   stage2DnaReserve: number;
-  resources: ResourceBag;
   inventory: SpaceInventory;
   tech: ShipTechLevels;
   squadCount: number;
+  isCoopActive?: boolean;
   unlockedModules: string[];
   onChangeShipConfig: (next: ShipConfig) => void;
   onUnlockModule: (category: ShipModuleCategory, option: ShipModuleOption) => boolean;
-  onBuyConsumable: (id: ShopConsumableId) => void;
-  onUpgradeLaser: () => void;
-  onUpgradeBooster: () => void;
-  onUpgradeFuelTank: () => void;
-  onUpgradeMissile: () => void;
-  onUpgradeThermoGun: () => void;
-  onUpgradeAtmoGun: () => void;
-  onUpgradeCrewBay: () => void;
-  onUpgradeFoodBay: () => void;
   onOpenDnaConverter: () => void;
+  onOpenShop: () => void;
   onLaunchToSpace: () => void;
 }
 
@@ -108,10 +89,9 @@ type BuilderCategory =
   | 'wings'
   | 'engine'
   | 'weapon'
-  | 'accessory'
   | 'modules'
-  | 'paint'
-  | 'equipment';
+  | 'accessory'
+  | 'paint';
 
 const PALETTE_SWATCHES = [
   '#E87A30',
@@ -126,70 +106,143 @@ const PALETTE_SWATCHES = [
   '#2EC4B6',
 ];
 
-function getPartHighlightTags(opt: ShipModuleOption): { label: string; color: string }[] {
+const DEFAULT_CAM_POS = new THREE.Vector3(5.8, 3.35, 7.6);
+const DEFAULT_CAM_TARGET = new THREE.Vector3(0, 1.5, 0);
+
+/** Короткая суть детали (4–7 слов) для нижней строки-подсказки */
+const PART_SHORT_HINTS: Record<string, string> = {
+  // Корпусы
+  'hull:0': 'Лёгкий базовый корпус для быстрого старта',
+  'hull:1': 'Сбалансированный корпус со щитом и манёвренностью',
+  'hull:2': 'Скоростной корпус для перехвата и варпа',
+  'hull:3': 'Усиленная броня и вместительный грузовой отсек',
+  'hull:4': 'Научный корпус с запасом щита и энергии',
+  'hull:5': 'Тяжёлый дредноут с максимальной бронёй корпуса',
+  // Кабины
+  'cockpit:0': 'Компактная стартовая обзорная кабина',
+  'cockpit:1': 'Панорамный купол с ровным балансом систем',
+  'cockpit:2': 'Боевой визор — скорость и точность огня',
+  'cockpit:3': 'Бронированный мостик с усиленным щитом',
+  'cockpit:4': 'Био-сфера усиливает энергию и дальность варпа',
+  'cockpit:5': 'Элитная рубка для дальних перелётов и боя',
+  // Крылья
+  'wings:0': 'Короткие базовые стабилизаторы полёта',
+  'wings:1': 'Стреловидные крылья для уверенного манёвра',
+  'wings:2': 'Четыре плавника для резких боевых виражей',
+  'wings:3': 'Силовое кольцо укрепляет щиты корабля',
+  'wings:4': 'Широкие пилоны заметно расширяют трюм',
+  'wings:5': 'Солнечные паруса питают энергию и варп',
+  'wings:6': 'Элитные трёхсекционные крылья флагмана',
+  // Двигатели
+  'engine:0': 'Компактный базовый ионный ускоритель',
+  'engine:1': 'Парные сопла с ровной крейсерской тягой',
+  'engine:2': 'Четыре форсажных сопла для высокой скорости',
+  'engine:3': 'Турбина открывает дальние гиперпрыжки',
+  'engine:4': 'Грави-ядро усиливает щиты и трюм корабля',
+  'engine:5': 'Предельная скорость и межгалактический варп',
+  // Оружие
+  'weapon:0': 'Базовый лазерный и захватный излучатель',
+  'weapon:1': 'Надёжный импульсный лазер для орбиты',
+  'weapon:2': 'Спаренные пушки с высоким уроном по базам',
+  'weapon:3': 'Усиленный луч захвата и расширенный трюм',
+  'weapon:4': 'Фокусированный кристальный луч с энергией',
+  'weapon:5': 'Тяжёлая орбитальная пушка против боссов',
+  // Обвес
+  'accessory:0': 'Свободный слот без внешнего модуля',
+  'accessory:1': 'Шпиль разведки увеличивает дальность варпа',
+  'accessory:2': 'Генератор добавляет мощный силовой щит',
+  'accessory:3': 'Подвесные отсеки для флоры и существ',
+  'accessory:4': 'Дополнительный реактор питает все системы',
+  'accessory:5': 'Бортовые турели усиливают огневую мощь',
+  // Модули
+  'fuelTank:0': 'Стандартные бортовые топливные баллоны',
+  'fuelTank:1': '+25% запаса форсажа, энергии и варпа',
+  'fuelTank:2': '+50% запаса форсажа и дальности прыжков',
+  'fuelTank:3': '+85% запаса форсажа для дальних перелётов',
+  'missilePod:0': 'Базовый подкрыльевой залп из 2 ракет',
+  'missilePod:1': 'Залп из 3 самонаводящихся ракет по флоту',
+  'missilePod:2': 'Сдвоенные кассеты — залп из 4 ракет',
+  'missilePod:3': 'Элитный торпедный залп из 6 ракет',
+  'terraformGun:0': 'Базовый излучатель климата и био-сканера',
+  'terraformGun:1': '+35% силы климат-луча и экономия заряда',
+  'terraformGun:2': '+75% силы терраформинга и шанс бесплатного луча',
+};
+
+function getPartShortHint(category: ShipModuleCategory, opt: ShipModuleOption): string {
+  const key = `${category}:${opt.id}`;
+  return PART_SHORT_HINTS[key] ?? opt.desc;
+}
+
+function getReadablePartStats(opt: ShipModuleOption): { label: string; color: string }[] {
   const tags: { label: string; score: number; color: string }[] = [];
-  if (opt.speed >= 15) tags.push({ label: `Скорость +${opt.speed}`, score: opt.speed, color: '#48BFE3' });
-  if (opt.shield >= 35) tags.push({ label: `Щит +${opt.shield}`, score: opt.shield * 0.4, color: '#54B878' });
-  if (opt.energy >= 35) tags.push({ label: `Энергия +${opt.energy}`, score: opt.energy * 0.4, color: '#F5C242' });
-  if (opt.warp >= 12) tags.push({ label: `Варп +${opt.warp}`, score: opt.warp * 1.3, color: '#88C8FF' });
-  if (opt.weapon >= 18) tags.push({ label: `Урон +${opt.weapon}`, score: opt.weapon * 0.8, color: '#E87A30' });
-  if (opt.cargo >= 8) tags.push({ label: `Трюм +${opt.cargo}`, score: opt.cargo * 1.9, color: '#B8D4E8' });
+  if (opt.speed >= 8) {
+    tags.push({ label: `⚡ Скор. +${opt.speed}`, score: opt.speed * 1.15, color: '#38BDF8' });
+  }
+  if (opt.shield >= 12) {
+    tags.push({ label: `🛡 Щит +${opt.shield}`, score: opt.shield * 0.48, color: '#4ADE80' });
+  }
+  if (opt.weapon >= 10) {
+    tags.push({ label: `🔥 Урон +${opt.weapon}`, score: opt.weapon * 0.95, color: '#FB923C' });
+  }
+  if (opt.warp >= 6) {
+    tags.push({ label: `✨ Варп +${opt.warp}`, score: opt.warp * 1.45, color: '#93C5FD' });
+  }
+  if (opt.energy >= 24) {
+    tags.push({ label: `⛽ Топл. +${opt.energy}`, score: opt.energy * 0.36, color: '#F5C242' });
+  }
+  if (opt.cargo >= 6) {
+    tags.push({ label: `📦 Трюм +${opt.cargo}`, score: opt.cargo * 1.6, color: '#CBD5E1' });
+  }
   tags.sort((a, b) => b.score - a.score);
-  return tags.slice(0, 3).map(({ label, color }) => ({ label, color }));
+  return tags.slice(0, 2).map(({ label, color }) => ({ label, color }));
+}
+
+function tierBadgeClass(tier: 1 | 2 | 3): string {
+  if (tier === 3) return 'bg-[#3A214B] text-[#D8B4FE] border-[#C084FC]/60';
+  if (tier === 2) return 'bg-[#1D3549] text-[#7CE2FF] border-[#38BDF8]/55';
+  return 'bg-[#172834] text-[#9AB6CA] border-[#48BFE3]/25';
 }
 
 export const ShipBuilder: React.FC<ShipBuilderProps> = ({
-  species,
   appearance,
-  heroLevel,
   heroStats,
   shipLevel,
   shipXp,
-  shipBuildBonusPoints,
   shipConfig,
   money,
   stage2DnaReserve,
-  resources,
   inventory,
   tech,
   squadCount,
   unlockedModules,
   onChangeShipConfig,
   onUnlockModule,
-  onBuyConsumable,
-  onUpgradeLaser,
-  onUpgradeBooster,
-  onUpgradeFuelTank,
-  onUpgradeMissile,
-  onUpgradeThermoGun,
-  onUpgradeAtmoGun,
-  onUpgradeCrewBay,
-  onUpgradeFoodBay,
   onOpenDnaConverter,
+  onOpenShop,
   onLaunchToSpace,
+  isCoopActive = false,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [category, setCategory] = useState<BuilderCategory>('hull');
+  const [hoveredPart, setHoveredPart] = useState<{
+    category: ShipModuleCategory;
+    option: ShipModuleOption;
+  } | null>(null);
 
   const shipHolderRef = useRef<THREE.Group | null>(null);
   const shipMeshRef = useRef<THREE.Group | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
 
   const computedStats = useMemo(
     () => computeShipStats(shipConfig, heroStats),
     [shipConfig, heroStats],
   );
-  const captainBonuses = useMemo(() => computeCaptainBonuses(heroStats), [heroStats]);
-  const buildBudget = useMemo(
-    () => getShipBuildBudget(shipLevel, shipBuildBonusPoints),
-    [shipLevel, shipBuildBonusPoints],
-  );
   const xpToNext = useMemo(() => getShipXpToNextLevel(shipLevel), [shipLevel]);
-  const budgetRemaining = buildBudget - computedStats.buildCost;
-  const isOverBudget = budgetRemaining < 0;
-  const budgetUsagePct = Math.min(
-    100,
-    Math.round((computedStats.buildCost / Math.max(1, buildBudget)) * 100),
-  );
+  const maxFuel = getFuelTankCapacity(tech.fuelTankLevel);
+  const crewCap = getEffectiveCrewCapacity(tech.crewBayLevel ?? 1, isCoopActive);
+  const foodCharges = getShipFoodCharges(tech.foodBayLevel ?? 1);
+  const activeCrew = Math.min(squadCount, crewCap);
 
   // Инициализация 3D-ангара один раз (корабль строго по центру между левой и правой панелями)
   useEffect(() => {
@@ -206,18 +259,20 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       0.1,
       200,
     );
-    camera.position.set(5.8, 3.35, 7.6);
+    camera.position.copy(DEFAULT_CAM_POS);
+    cameraRef.current = camera;
 
     const { renderer, isSoftwareGl, dispose } = createStudioRenderer(container, scene);
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 1.5, 0);
+    controls.target.copy(DEFAULT_CAM_TARGET);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
     controls.minDistance = 4.2;
     controls.maxDistance = 14.5;
     controls.maxPolarAngle = Math.PI * 0.49;
     controls.update();
+    controlsRef.current = controls;
 
     scene.add(new THREE.HemisphereLight('#A8DCFA', '#1A2D3D', 1.15));
     const keyLight = new THREE.DirectionalLight('#FFF0D4', 1.9);
@@ -350,6 +405,8 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       stopLoop();
       window.removeEventListener('resize', handleResize);
       controls.dispose();
+      controlsRef.current = null;
+      cameraRef.current = null;
       disposeObject3D(scene);
       dispose();
     };
@@ -375,26 +432,24 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
       'hullId' | 'cockpitId' | 'wingsId' | 'engineId' | 'weaponId' | 'accessoryId'
     >;
     scaleKey: keyof ShipPartScales;
-    title: string;
     items: ShipModuleOption[];
   } | null = useMemo(() => {
     switch (category) {
       case 'hull':
-        return { catKey: 'hull', idKey: 'hullId', scaleKey: 'hull', title: 'Корпус', items: SHIP_HULLS };
+        return { catKey: 'hull', idKey: 'hullId', scaleKey: 'hull', items: SHIP_HULLS };
       case 'cockpit':
-        return { catKey: 'cockpit', idKey: 'cockpitId', scaleKey: 'cockpit', title: 'Кабина', items: SHIP_COCKPITS };
+        return { catKey: 'cockpit', idKey: 'cockpitId', scaleKey: 'cockpit', items: SHIP_COCKPITS };
       case 'wings':
-        return { catKey: 'wings', idKey: 'wingsId', scaleKey: 'wings', title: 'Крылья', items: SHIP_WINGS };
+        return { catKey: 'wings', idKey: 'wingsId', scaleKey: 'wings', items: SHIP_WINGS };
       case 'engine':
-        return { catKey: 'engine', idKey: 'engineId', scaleKey: 'engine', title: 'Двигатели', items: SHIP_ENGINES };
+        return { catKey: 'engine', idKey: 'engineId', scaleKey: 'engine', items: SHIP_ENGINES };
       case 'weapon':
-        return { catKey: 'weapon', idKey: 'weaponId', scaleKey: 'weapon', title: 'Оружие', items: SHIP_WEAPONS };
+        return { catKey: 'weapon', idKey: 'weaponId', scaleKey: 'weapon', items: SHIP_WEAPONS };
       case 'accessory':
         return {
           catKey: 'accessory',
           idKey: 'accessoryId',
           scaleKey: 'accessory',
-          title: 'Обвес',
           items: SHIP_ACCESSORIES,
         };
       default:
@@ -403,10 +458,25 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
   }, [category]);
 
   const currentScale = activeCategoryMeta ? shipConfig.scales[activeCategoryMeta.scaleKey] : 1.0;
-  const currentOption = activeCategoryMeta
-    ? activeCategoryMeta.items[shipConfig[activeCategoryMeta.idKey]] ?? activeCategoryMeta.items[0]
-    : null;
-  const currentPartCost = currentOption ? computeModuleCost(currentOption, currentScale) : 0;
+
+  // Подсказка внизу левой панели: наведённая или выбранная деталь текущей категории
+  const activeHintText = useMemo(() => {
+    if (hoveredPart) {
+      return getPartShortHint(hoveredPart.category, hoveredPart.option);
+    }
+    if (activeCategoryMeta) {
+      const selectedOpt =
+        activeCategoryMeta.items.find((o) => o.id === shipConfig[activeCategoryMeta.idKey]) ??
+        activeCategoryMeta.items[0];
+      if (selectedOpt) return getPartShortHint(activeCategoryMeta.catKey, selectedOpt);
+    }
+    if (category === 'modules') {
+      const selectedTank =
+        SHIP_FUEL_TANKS.find((o) => o.id === shipConfig.fuelTankId) ?? SHIP_FUEL_TANKS[0];
+      return getPartShortHint('fuelTank', selectedTank);
+    }
+    return 'Выберите цвета корпуса, брони и кабины';
+  }, [hoveredPart, activeCategoryMeta, category, shipConfig]);
 
   const updatePartScale = (nextScaleRaw: number) => {
     if (!activeCategoryMeta) return;
@@ -420,6 +490,15 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     });
   };
 
+  const resetCameraView = () => {
+    spaceAudio.playClick();
+    if (cameraRef.current && controlsRef.current) {
+      cameraRef.current.position.copy(DEFAULT_CAM_POS);
+      controlsRef.current.target.copy(DEFAULT_CAM_TARGET);
+      controlsRef.current.update();
+    }
+  };
+
   const applySpeciesColors = () => {
     spaceAudio.playClick();
     onChangeShipConfig({
@@ -431,127 +510,232 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
     });
   };
 
-  const resetBalancedBuild = () => {
-    spaceAudio.playClick();
-    const balanced = createShipConfigFromAppearance(appearance);
-    onChangeShipConfig({
-      ...balanced,
-      primaryColor: shipConfig.primaryColor,
-      secondaryColor: shipConfig.secondaryColor,
-      accentColor: shipConfig.accentColor,
-      canopyColor: shipConfig.canopyColor,
-    });
-  };
+  const tabs: { id: BuilderCategory; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'hull', label: 'Корпус', icon: Box },
+    { id: 'cockpit', label: 'Кабина', icon: Compass },
+    { id: 'wings', label: 'Крылья', icon: Wind },
+    { id: 'engine', label: 'Двигатели', icon: Flame },
+    { id: 'weapon', label: 'Оружие', icon: Crosshair },
+    { id: 'modules', label: 'Модули', icon: Fuel },
+    { id: 'accessory', label: 'Обвес', icon: Sparkles },
+    { id: 'paint', label: 'Окраска', icon: Palette },
+  ];
 
-  const tabs: { id: BuilderCategory; label: string }[] = [
-    { id: 'hull', label: 'Корпус' },
-    { id: 'cockpit', label: 'Кабина' },
-    { id: 'wings', label: 'Крылья' },
-    { id: 'engine', label: 'Двигатели' },
-    { id: 'weapon', label: 'Оружие' },
-    { id: 'modules', label: 'Баки·Ракеты' },
-    { id: 'accessory', label: 'Обвес' },
-    { id: 'paint', label: 'Окраска' },
-    { id: 'equipment', label: 'Снаряж.' },
+  const moduleSections: {
+    title: string;
+    accent: string;
+    catKey: 'fuelTank' | 'missilePod' | 'terraformGun';
+    idKey: 'fuelTankId' | 'missilePodId' | 'terraformGunId';
+    items: ShipModuleOption[];
+  }[] = [
+    {
+      title: 'Топливные баки',
+      accent: '#F5C242',
+      catKey: 'fuelTank',
+      idKey: 'fuelTankId',
+      items: SHIP_FUEL_TANKS,
+    },
+    {
+      title: 'Ракетные поды',
+      accent: '#FF7D45',
+      catKey: 'missilePod',
+      idKey: 'missilePodId',
+      items: SHIP_MISSILE_PODS,
+    },
+    {
+      title: 'Терраформ-пушки',
+      accent: '#4ADE80',
+      catKey: 'terraformGun',
+      idKey: 'terraformGunId',
+      items: SHIP_TERRAFORM_GUNS,
+    },
   ];
 
   const statRows = [
     {
       label: 'Скорость',
       value: computedStats.speed,
-      pct: computedStats.percents.speedPct,
-      color: '#48BFE3',
-      icon: Rocket,
-      suffix: '',
-    },
-    {
-      label: 'Щит / Броня',
-      value: computedStats.shield,
-      pct: computedStats.percents.shieldPct,
-      color: '#54B878',
-      icon: Shield,
-      suffix: '',
-    },
-    {
-      label: 'Энергия',
-      value: computedStats.maxEnergy,
-      pct: computedStats.percents.energyPct,
-      color: '#F5C242',
+      max: SHIP_STAT_MAX.speed,
+      color: '#38BDF8',
       icon: Zap,
-      suffix: '',
     },
     {
-      label: 'Дальность варпа',
+      label: 'Щит',
+      value: computedStats.shield,
+      max: SHIP_STAT_MAX.shield,
+      color: '#4ADE80',
+      icon: Shield,
+    },
+    {
+      label: 'Топливо',
+      value: maxFuel,
+      max: 420,
+      color: '#F5C242',
+      icon: Fuel,
+    },
+    {
+      label: 'Варп',
       value: computedStats.warpRange,
-      pct: computedStats.percents.warpPct,
+      max: SHIP_STAT_MAX.warp,
       color: '#88C8FF',
-      icon: Compass,
-      suffix: ' пк',
-    },
-    {
-      label: 'Оружие',
-      value: computedStats.weaponPower,
-      pct: computedStats.percents.weaponPct,
-      color: '#E87A30',
-      icon: Crosshair,
-      suffix: '',
-    },
-    {
-      label: 'Трюм',
-      value: computedStats.cargoCapacity,
-      pct: computedStats.percents.cargoPct,
-      color: '#B8D4E8',
-      icon: Package,
-      suffix: ' сл.',
+      icon: Sparkles,
     },
   ];
 
-  const tierStyle = (tier: 1 | 2 | 3) => {
-    if (tier === 3) return 'bg-[#3B2016] text-[#F5A342] border-[#E87A30]/60';
-    if (tier === 2) return 'bg-[#292A19] text-[#F5C242] border-[#F5C242]/50';
-    return 'bg-[#142B3A] text-[#7CE2FF] border-[#48BFE3]/40';
+  const renderPartCard = (
+    catKey: ShipModuleCategory,
+    idKey: keyof Pick<
+      ShipConfig,
+      | 'hullId'
+      | 'cockpitId'
+      | 'wingsId'
+      | 'engineId'
+      | 'weaponId'
+      | 'accessoryId'
+      | 'fuelTankId'
+      | 'missilePodId'
+      | 'terraformGunId'
+    >,
+    opt: ShipModuleOption,
+  ) => {
+    const selected = shipConfig[idKey] === opt.id;
+    const buyPrice = getShipPartBuyPrice(catKey, opt);
+    const unlockKey = makeModuleUnlockKey(catKey, opt.id);
+    const isOwned = buyPrice <= 0 || selected || unlockedModules.includes(unlockKey);
+    const canAfford = money >= buyPrice;
+    const tags = getReadablePartStats(opt);
+
+    return (
+      <button
+        key={opt.id}
+        type="button"
+        data-testid={`builder-part-${catKey}-${opt.id}`}
+        onMouseEnter={() => setHoveredPart({ category: catKey, option: opt })}
+        onMouseLeave={() => setHoveredPart(null)}
+        onFocus={() => setHoveredPart({ category: catKey, option: opt })}
+        onClick={() => {
+          if (!isOwned) {
+            const ok = onUnlockModule(catKey, opt);
+            if (ok) {
+              spaceAudio.playVictory();
+              onChangeShipConfig({
+                ...shipConfig,
+                [idKey]: opt.id,
+              });
+            }
+            return;
+          }
+          spaceAudio.playClick();
+          onChangeShipConfig({
+            ...shipConfig,
+            [idKey]: opt.id,
+          });
+        }}
+        className={`text-left p-2 rounded-xl border transition-all flex flex-col justify-between gap-1.5 min-h-[76px] cursor-pointer ${
+          selected
+            ? 'bg-[#213B4F] border-[#F5C242] shadow-md'
+            : isOwned
+              ? 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/70'
+              : canAfford
+                ? 'bg-[#131F2C] border-[#F5C242]/40 hover:border-[#F5C242]'
+                : 'bg-[#121922] border-[#EF4444]/35 opacity-80 hover:opacity-100'
+        }`}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          {/* Стилизованный SVG-силуэт детали */}
+          <div
+            className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+              selected
+                ? 'bg-[#152836] border-[#F5C242]/60'
+                : 'bg-[#0C1722] border-[#48BFE3]/25'
+            }`}
+          >
+            <ShipPartIcon category={catKey} partId={opt.id} selected={selected} className="w-7 h-7" />
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center justify-between gap-1">
+              <span
+                className={`text-[9px] font-display font-bold px-1 py-0.5 rounded border leading-none ${tierBadgeClass(opt.tier)}`}
+              >
+                Т{opt.tier}
+              </span>
+              {isOwned ? (
+                <span
+                  className={`inline-flex items-center justify-center w-4 h-4 rounded-full ${
+                    selected ? 'bg-[#F5C242]/20 text-[#F5C242]' : 'bg-[#4ADE80]/15 text-[#4ADE80]'
+                  }`}
+                  title="Куплено"
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+              ) : (
+                <span
+                  className={`hud-num text-[10px] font-extrabold leading-none ${
+                    canAfford ? 'text-[#F5C242]' : 'text-[#FCA5A5]'
+                  }`}
+                >
+                  ✦ {buyPrice}
+                </span>
+              )}
+            </div>
+
+            <div
+              title={opt.name}
+              className="font-display font-bold text-[11px] text-[#EAF4FA] leading-tight line-clamp-1"
+            >
+              {opt.name}
+            </div>
+          </div>
+        </div>
+
+        {/* Читаемые статы: иконка + короткое слово + значение (или База) */}
+        <div className="flex flex-wrap items-center gap-1">
+          {tags.length > 0 ? (
+            tags.map((tag) => (
+              <span
+                key={tag.label}
+                className="hud-num text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-[#0C1722] leading-none whitespace-nowrap"
+                style={{ color: tag.color }}
+              >
+                {tag.label}
+              </span>
+            ))
+          ) : (
+            <span className="text-[9.5px] font-display font-bold px-1.5 py-0.5 rounded bg-[#0C1722] text-[#8DAAC0] leading-none">
+              База
+            </span>
+          )}
+        </div>
+      </button>
+    );
   };
 
   return (
-    <div className="relative w-full h-full">
-      <div
-        ref={mountRef}
-        data-testid="shipbuilder-canvas"
-        className="w-full h-full cursor-grab active:cursor-grabbing"
-      />
+    <div className="relative w-full h-full select-none">
+      <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
-      {/* ЛЕВАЯ ПАНЕЛЬ: ДЕТАЛИ КОРАБЛЯ, РАЗМЕРЫ, ОКРАСКА И СНАРЯЖЕНИЕ */}
+      {/* ЛЕВАЯ ПАНЕЛЬ: КАТЕГОРИИ, РАЗМЕР В 1 СТРОКУ, СЕТКА ДЕТАЛЕЙ С СИЛУЭТАМИ И СТРОКА-ПОДСКАЗКА */}
       <aside
         data-testid="builder-parts-panel"
-        className="fixed left-4 top-[78px] bottom-20 z-20 w-[348px] max-w-[45vw] hud-panel rounded-2xl p-3.5 flex flex-col gap-2.5 overflow-hidden"
+        className="fixed left-4 top-[74px] bottom-[56px] z-20 w-[356px] max-w-[46vw] hud-panel rounded-2xl p-3 flex flex-col gap-2"
       >
-        <div className="flex items-center justify-between border-b border-[#48BFE3]/25 pb-2">
-          <div>
-            <h2 className="font-display font-bold text-base text-[#EAF4FA] leading-tight">
-              {category === 'equipment'
-                ? 'Снаряжение и Модули'
-                : category === 'modules'
-                  ? 'Баки, Ракеты и Пушки'
-                  : 'Детали корабля'}
-            </h2>
-            <p className="text-[11px] text-[#8FAEC4]">
-              Флагман «{species}» · вращайте 3D-модель
-            </p>
-          </div>
+        <div className="flex items-center justify-between">
+          <h2 className="font-display font-bold text-sm text-[#EAF4FA]">Детали</h2>
           <button
             type="button"
-            onClick={applySpeciesColors}
-            title="Применить цвета вида из Этапа 2"
-            aria-label="Применить цвета вида"
-            className="p-1.5 rounded-lg bg-[#1A2F40] hover:bg-[#244158] border border-[#48BFE3]/40 text-[#48BFE3] cursor-pointer"
+            title="Сбросить ракурс 3D-модели"
+            onClick={resetCameraView}
+            className="p-1.5 rounded-lg bg-[#162735] hover:bg-[#223B4F] text-[#9AB6CA] hover:text-[#EAF4FA] transition-colors cursor-pointer"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* 9 вкладок (3x3) */}
-        <div className="grid grid-cols-3 gap-1">
+        {/* Компактная 2-рядная сетка 8 категорий (иконка + 1 слово) */}
+        <div className="grid grid-cols-4 gap-1">
           {tabs.map((tab) => {
+            const Icon = tab.icon;
             const active = category === tab.id;
             return (
               <button
@@ -560,398 +744,113 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
                 data-testid={`builder-tab-${tab.id}`}
                 onClick={() => {
                   spaceAudio.playClick();
+                  setHoveredPart(null);
                   setCategory(tab.id);
                 }}
-                className={`px-1.5 py-1.5 rounded-lg text-[11px] font-display font-semibold transition-colors whitespace-nowrap truncate cursor-pointer ${
+                className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl text-[10px] font-display font-bold transition-all cursor-pointer ${
                   active
-                    ? tab.id === 'equipment'
-                      ? 'bg-[#E87A30] text-white'
-                      : tab.id === 'modules'
-                        ? 'bg-[#48BFE3] text-[#0B1722]'
-                        : 'bg-[#F5C242] text-[#111E28]'
-                    : 'bg-[#192A38] text-[#B8D0E0] hover:bg-[#22384A]'
+                    ? 'bg-[#F5C242] text-[#0E1924] shadow-sm'
+                    : 'bg-[#142330] text-[#9CB8CC] hover:bg-[#1E3548] hover:text-[#EAF4FA]'
                 }`}
               >
-                {tab.label}
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate max-w-full leading-none">{tab.label}</span>
               </button>
             );
           })}
         </div>
 
-        {/* Регулятор размера выбранной детали (0.7x .. 1.8x) */}
+        {/* Однострочный бесплатный ползунок размера детали */}
         {activeCategoryMeta && (
-          <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/35 px-3 py-2 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1.5 font-display font-semibold text-[#CBE2F2]">
-                <Sliders className="w-3.5 h-3.5 text-[#48BFE3]" />
-                <span>Размер: {activeCategoryMeta.title}</span>
-              </span>
-              <span className="hud-num font-bold text-[#F5C242]">
-                {currentScale.toFixed(2)}× · {currentPartCost} очк.
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Уменьшить деталь"
-                disabled={currentOption?.baseCost === 0 || currentScale <= 0.7}
-                onClick={() => {
-                  spaceAudio.playClick();
-                  updatePartScale(currentScale - 0.1);
-                }}
-                className="p-1 rounded-md bg-[#1B3142] hover:bg-[#25445C] disabled:opacity-40 text-[#CFE4F2] cursor-pointer"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-
-              <input
-                type="range"
-                aria-label={`Размер детали: ${activeCategoryMeta.title}`}
-                data-testid="part-scale-slider"
-                min={0.7}
-                max={1.8}
-                step={0.05}
-                disabled={currentOption?.baseCost === 0}
-                value={currentScale}
-                onChange={(e) => updatePartScale(Number(e.target.value))}
-                className="flex-1 accent-[#F5C242] cursor-pointer h-1.5 bg-[#1C3244] rounded-lg"
-              />
-
-              <button
-                type="button"
-                aria-label="Увеличить деталь"
-                disabled={currentOption?.baseCost === 0 || currentScale >= 1.8}
-                onClick={() => {
-                  spaceAudio.playClick();
-                  updatePartScale(currentScale + 0.1);
-                }}
-                className="p-1 rounded-md bg-[#1B3142] hover:bg-[#25445C] disabled:opacity-40 text-[#CFE4F2] cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <div className="flex justify-between text-[10px] text-[#7F9EB4]">
-              <span>0.7× (эконом)</span>
-              <span>1.0× (норма)</span>
-              <span>1.8× (гигант)</span>
-            </div>
+          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#101D28] border border-[#48BFE3]/25">
+            <span className="text-[11px] font-display font-semibold text-[#8ECAE6] shrink-0">
+              Размер
+            </span>
+            <button
+              type="button"
+              aria-label="Уменьшить размер"
+              onClick={() => {
+                spaceAudio.playClick();
+                updatePartScale(currentScale - 0.1);
+              }}
+              className="w-5 h-5 rounded bg-[#182B3B] hover:bg-[#234056] flex items-center justify-center text-[#CFE4F2] cursor-pointer shrink-0"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <input
+              type="range"
+              aria-label="Размер детали"
+              min={0.7}
+              max={1.8}
+              step={0.05}
+              value={currentScale}
+              onChange={(e) => updatePartScale(Number(e.target.value))}
+              className="flex-1 h-1.5 accent-[#F5C242] cursor-pointer"
+            />
+            <button
+              type="button"
+              aria-label="Увеличить размер"
+              onClick={() => {
+                spaceAudio.playClick();
+                updatePartScale(currentScale + 0.1);
+              }}
+              className="w-5 h-5 rounded bg-[#182B3B] hover:bg-[#234056] flex items-center justify-center text-[#CFE4F2] cursor-pointer shrink-0"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+            <span className="hud-num text-[11px] font-extrabold text-[#F5C242] w-8 text-right shrink-0">
+              {currentScale.toFixed(1)}×
+            </span>
           </div>
         )}
 
-        {/* Список деталей / Баков-Ракет-Пушек / окраски / магазина снаряжения */}
-        <div className="flex-1 overflow-y-auto pr-1 space-y-1.5">
-          {category === 'equipment' ? (
-            <EquipmentShopPanel
-              compact
-              money={money}
-              resources={resources}
-              inventory={inventory}
-              tech={tech}
-              onBuyConsumable={onBuyConsumable}
-              onUpgradeLaser={onUpgradeLaser}
-              onUpgradeBooster={onUpgradeBooster}
-              onUpgradeFuelTank={onUpgradeFuelTank}
-              onUpgradeMissile={onUpgradeMissile}
-              onUpgradeThermoGun={onUpgradeThermoGun}
-              onUpgradeAtmoGun={onUpgradeAtmoGun}
-              onUpgradeCrewBay={onUpgradeCrewBay}
-              onUpgradeFoodBay={onUpgradeFoodBay}
-            />
-          ) : category === 'modules' ? (
-            <div className="space-y-3" data-testid="builder-special-modules">
-              {(
-                [
-                  {
-                    sectionTitle: 'ТОПЛИВНЫЕ БАКИ (БАКИ)',
-                    accent: '#48BFE3',
-                    catKey: 'fuelTank' as const,
-                    idKey: 'fuelTankId' as const,
-                    items: SHIP_FUEL_TANKS,
-                  },
-                  {
-                    sectionTitle: 'РАКЕТНЫЕ ПОДЫ (РАКЕТЫ [8])',
-                    accent: '#E87A30',
-                    catKey: 'missilePod' as const,
-                    idKey: 'missilePodId' as const,
-                    items: SHIP_MISSILE_PODS,
-                  },
-                  {
-                    sectionTitle: 'ТЕРРАФОРМ-ПУШКИ (ПУШКИ)',
-                    accent: '#54B878',
-                    catKey: 'terraformGun' as const,
-                    idKey: 'terraformGunId' as const,
-                    items: SHIP_TERRAFORM_GUNS,
-                  },
-                ] as const
-              ).map((sec) => {
-                const selectedId = shipConfig[sec.idKey] ?? 0;
-                return (
-                  <div key={sec.catKey} className="space-y-1.5">
-                    <div
-                      className="text-[10px] font-display font-extrabold tracking-wider uppercase px-1"
-                      style={{ color: sec.accent }}
-                    >
-                      {sec.sectionTitle}
-                    </div>
-                    {sec.items.map((opt) => {
-                      const selected = selectedId === opt.id;
-                      const unlockCost = getShipModuleUnlockCost(sec.catKey, opt);
-                      const unlockKey = makeModuleUnlockKey(sec.catKey, opt.id);
-                      const isUnlocked =
-                        !unlockCost || selected || unlockedModules.includes(unlockKey);
-                      const canUnlock = unlockCost
-                        ? canAffordCost(money, resources, unlockCost)
-                        : true;
-
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            if (!isUnlocked) {
-                              const ok = onUnlockModule(sec.catKey, opt);
-                              if (ok) {
-                                spaceAudio.playVictory();
-                                onChangeShipConfig({
-                                  ...shipConfig,
-                                  [sec.idKey]: opt.id,
-                                });
-                              }
-                              return;
-                            }
-                            spaceAudio.playClick();
-                            onChangeShipConfig({
-                              ...shipConfig,
-                              [sec.idKey]: opt.id,
-                            });
-                          }}
-                          className={`w-full text-left p-2 rounded-xl border transition-all cursor-pointer ${
-                            selected
-                              ? 'bg-[#213B4F] border-[#F5C242] shadow-md'
-                              : isUnlocked
-                                ? 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/65'
-                                : 'bg-[#111C27] border-[#E87A30]/35 hover:border-[#F5C242]/75'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <span
-                                className={`text-[9px] font-display font-bold px-1.5 py-0.5 rounded border shrink-0 ${tierStyle(opt.tier)}`}
-                              >
-                                Т{opt.tier}
-                              </span>
-                              {!isUnlocked && <Lock className="w-3 h-3 text-[#F5C242] shrink-0" />}
-                              <span className="font-display font-semibold text-xs text-[#EAF4FA] truncate">
-                                {opt.name}
-                              </span>
-                            </div>
-                            <span
-                              className={`hud-num text-[11px] font-bold shrink-0 ${
-                                selected ? 'text-[#F5C242]' : 'text-[#8ECAE6]'
-                              }`}
-                            >
-                              {opt.baseCost} очк.
-                            </span>
-                          </div>
-                          <p className="text-[10px] text-[#90ACC0] mt-0.5 leading-snug">{opt.desc}</p>
-
-                          {!isUnlocked && unlockCost && (
-                            <div className="mt-1.5 pt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-1">
-                              <div className="flex flex-wrap gap-1">
-                                <span
-                                  className={`hud-num text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                                    money >= unlockCost.money
-                                      ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
-                                      : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
-                                  }`}
-                                >
-                                  {unlockCost.money} Д.
-                                </span>
-                                {RESOURCE_TYPES.map((rk) => {
-                                  const req = unlockCost.resources[rk] || 0;
-                                  if (req <= 0) return null;
-                                  const rMeta = RESOURCE_META[rk];
-                                  const enough = (resources[rk] || 0) >= req;
-                                  return (
-                                    <span
-                                      key={rk}
-                                      className="hud-num text-[10px] font-semibold px-1.5 py-0.5 rounded border"
-                                      style={{
-                                        backgroundColor: enough
-                                          ? rMeta.bgColor
-                                          : 'rgba(120, 32, 32, 0.35)',
-                                        borderColor: enough ? `${rMeta.color}88` : '#F05D5E',
-                                        color: enough ? rMeta.color : '#FF9496',
-                                      }}
-                                    >
-                                      {rMeta.shortName} {req}
-                                    </span>
-                                  );
-                                })}
-                              </div>
-                              <span
-                                className={`text-[10px] font-display font-bold ${
-                                  canUnlock ? 'text-[#54B878]' : 'text-[#FF8D8E]'
-                                }`}
-                              >
-                                {canUnlock ? 'Открыть' : 'Нужны ресурсы'}
-                              </span>
-                            </div>
-                          )}
-                        </button>
-                      );
-                    })}
+        {/* Сетка деталей / Модулей / Окраски */}
+        <div className="flex-1 overflow-y-auto pr-0.5">
+          {category === 'modules' ? (
+            <div className="space-y-2.5">
+              {moduleSections.map((sec) => (
+                <div key={sec.catKey} className="space-y-1">
+                  <div
+                    className="text-[10px] font-display font-extrabold uppercase tracking-wider px-0.5"
+                    style={{ color: sec.accent }}
+                  >
+                    {sec.title}
                   </div>
-                );
-              })}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {sec.items.map((opt) => renderPartCard(sec.catKey, sec.idKey, opt))}
+                  </div>
+                </div>
+              ))}
             </div>
           ) : activeCategoryMeta ? (
-            activeCategoryMeta.items.map((opt) => {
-              const selected = shipConfig[activeCategoryMeta.idKey] === opt.id;
-              const costAtScale = computeModuleCost(opt, currentScale);
-              const tags = getPartHighlightTags(opt);
-              const unlockCost = getShipModuleUnlockCost(activeCategoryMeta.catKey, opt);
-              const unlockKey = makeModuleUnlockKey(activeCategoryMeta.catKey, opt.id);
-              const isUnlocked =
-                !unlockCost || selected || unlockedModules.includes(unlockKey);
-              const canUnlock = unlockCost ? canAffordCost(money, resources, unlockCost) : true;
-
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    if (!isUnlocked) {
-                      const ok = onUnlockModule(activeCategoryMeta.catKey, opt);
-                      if (ok) {
-                        spaceAudio.playVictory();
-                        onChangeShipConfig({
-                          ...shipConfig,
-                          [activeCategoryMeta.idKey]: opt.id,
-                        });
-                      }
-                      return;
-                    }
-                    spaceAudio.playClick();
-                    onChangeShipConfig({
-                      ...shipConfig,
-                      [activeCategoryMeta.idKey]: opt.id,
-                    });
-                  }}
-                  className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
-                    selected
-                      ? 'bg-[#213B4F] border-[#F5C242] shadow-md'
-                      : isUnlocked
-                        ? 'bg-[#142330] border-[#48BFE3]/25 hover:border-[#48BFE3]/65'
-                        : 'bg-[#111C27] border-[#E87A30]/35 hover:border-[#F5C242]/75'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`text-[9px] font-display font-bold px-1.5 py-0.5 rounded border shrink-0 ${tierStyle(opt.tier)}`}
-                      >
-                        Т{opt.tier}
-                      </span>
-                      {!isUnlocked && <Lock className="w-3 h-3 text-[#F5C242] shrink-0" />}
-                      <span className="font-display font-semibold text-xs text-[#EAF4FA] truncate">
-                        {opt.name}
-                      </span>
-                    </div>
-                    <span
-                      className={`hud-num text-[11px] font-bold shrink-0 ${
-                        selected ? 'text-[#F5C242]' : 'text-[#8ECAE6]'
-                      }`}
-                    >
-                      {costAtScale} очк.
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#90ACC0] mt-0.5 leading-snug">{opt.desc}</p>
-
-                  {tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-1.5">
-                      {tags.map((t) => (
-                        <span
-                          key={t.label}
-                          className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[#0F1B26] border border-white/10"
-                          style={{ color: t.color }}
-                        >
-                          {t.label}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Цена разблокировки продвинутых деталей (Tier 2 / Tier 3) в Деньгах + ресурсах */}
-                  {!isUnlocked && unlockCost && (
-                    <div className="mt-2 pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-1">
-                      <div className="flex flex-wrap gap-1">
-                        <span
-                          className={`hud-num text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                            money >= unlockCost.money
-                              ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
-                              : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
-                          }`}
-                        >
-                          {unlockCost.money} Д.
-                        </span>
-                        {RESOURCE_TYPES.map((rk) => {
-                          const req = unlockCost.resources[rk] || 0;
-                          if (req <= 0) return null;
-                          const rMeta = RESOURCE_META[rk];
-                          const enough = (resources[rk] || 0) >= req;
-                          return (
-                            <span
-                              key={rk}
-                              className="hud-num text-[10px] font-semibold px-1.5 py-0.5 rounded border"
-                              style={{
-                                backgroundColor: enough
-                                  ? rMeta.bgColor
-                                  : 'rgba(120, 32, 32, 0.35)',
-                                borderColor: enough ? `${rMeta.color}88` : '#F05D5E',
-                                color: enough ? rMeta.color : '#FF9496',
-                              }}
-                            >
-                              {rMeta.shortName} {req}
-                            </span>
-                          );
-                        })}
-                      </div>
-                      <span
-                        className={`text-[10px] font-display font-bold ${
-                          canUnlock ? 'text-[#54B878]' : 'text-[#FF8D8E]'
-                        }`}
-                      >
-                        {canUnlock ? 'Открыть' : 'Нужны ресурсы'}
-                      </span>
-                    </div>
-                  )}
-                </button>
-              );
-            })
+            <div className="grid grid-cols-2 gap-1.5">
+              {activeCategoryMeta.items.map((opt) =>
+                renderPartCard(activeCategoryMeta.catKey, activeCategoryMeta.idKey, opt),
+              )}
+            </div>
           ) : (
-            <div className="space-y-3 pt-1">
+            <div className="space-y-2.5 pt-0.5">
               <button
                 type="button"
                 onClick={applySpeciesColors}
-                className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-[#1F3A4D] hover:bg-[#294C64] border border-[#48BFE3]/50 text-xs font-semibold text-[#EAF4FA] cursor-pointer"
+                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#1F3A4D] hover:bg-[#294C64] border border-[#48BFE3]/50 text-xs font-display font-bold text-[#EAF4FA] cursor-pointer"
               >
-                <Palette className="w-4 h-4 text-[#F5C242]" />
-                <span>Автоподбор цветов вида (Этап 2)</span>
+                <Palette className="w-3.5 h-3.5 text-[#F5C242]" />
+                <span>Цвета вида</span>
               </button>
 
               {(
                 [
-                  { label: 'Основной корпус', key: 'primaryColor' },
-                  { label: 'Вторичная броня', key: 'secondaryColor' },
-                  { label: 'Акцентные полосы', key: 'accentColor' },
-                  { label: 'Стекло кабины', key: 'canopyColor' },
+                  { label: 'Корпус', key: 'primaryColor' },
+                  { label: 'Броня', key: 'secondaryColor' },
+                  { label: 'Акцент', key: 'accentColor' },
+                  { label: 'Кабина', key: 'canopyColor' },
                 ] as const
               ).map(({ label, key }) => (
-                <div key={key} className="space-y-1.5">
-                  <div className="text-xs text-[#9AB6CA] font-medium">{label}</div>
+                <div key={key} className="space-y-1">
+                  <div className="text-[11px] font-display font-semibold text-[#9AB6CA]">
+                    {label}
+                  </div>
                   <div className="flex flex-wrap gap-1.5">
                     {PALETTE_SWATCHES.map((hex) => {
                       const active = shipConfig[key].toLowerCase() === hex.toLowerCase();
@@ -979,136 +878,78 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
             </div>
           )}
         </div>
+
+        {/* Компактная нижняя строка-подсказка (36px) для выбранной/наведённой детали */}
+        <div
+          data-testid="builder-part-hint"
+          className="h-[36px] shrink-0 rounded-xl bg-[#0D1A25] border border-[#48BFE3]/25 px-2.5 flex items-center gap-2 text-[11px] text-[#9EC0D6]"
+        >
+          <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+          <span className="truncate leading-tight">{activeHintText}</span>
+        </div>
       </aside>
 
-      {/* ПРАВАЯ ПАНЕЛЬ: УРОВЕНЬ КОРАБЛЯ, ОЧКИ СБОРКИ, ХАРАКТЕРИСТИКИ И ОБМЕН ДНК */}
+      {/* ПРАВАЯ ПАНЕЛЬ: КОМПАКТНАЯ СТАТИСТИКА БЕЗ СКРОЛЛА */}
       <aside
         data-testid="builder-stats-panel"
-        className="fixed right-4 top-[78px] bottom-20 z-20 w-[298px] max-w-[42vw] hud-panel rounded-2xl p-3.5 flex flex-col gap-3 overflow-y-auto"
+        className="fixed right-4 top-[74px] z-20 w-[270px] max-w-[40vw] hud-panel rounded-2xl p-3 flex flex-col gap-2.5"
       >
-        <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/35 p-3 space-y-1.5">
-          <div className="flex items-center justify-between">
-            <span className="font-display font-bold text-sm text-[#EAF4FA] flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-[#F5C242]" />
-              <span>Корабль Ур.{shipLevel}</span>
-            </span>
-            <span className="hud-num text-[11px] font-semibold text-[#48BFE3]">
-              {shipXp}/{xpToNext} XP
-            </span>
-          </div>
-          <div className="h-1.5 w-full rounded-full bg-[#0A141D] overflow-hidden">
-            <div
-              className="h-full rounded-full bg-[#48BFE3] transition-all"
-              style={{ width: `${Math.min(100, Math.round((shipXp / Math.max(1, xpToNext)) * 100))}%` }}
-            />
-          </div>
-          <div className="flex items-center justify-between text-[10px] text-[#83A4BA]">
-            <span>Лазер МК-{tech.laserLevel} · Форсаж МК-{tech.boosterLevel}</span>
+        {/* Верх: Уровень корабля + полоска XP + кнопка обмена ДНК */}
+        <div className="rounded-xl bg-[#101E2B] border border-[#48BFE3]/30 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-baseline gap-1.5">
+              <span
+                data-testid="builder-ship-level"
+                className="font-display font-extrabold text-sm text-[#F5C242]"
+              >
+                Ур. {shipLevel}
+              </span>
+              <span className="hud-num text-[10px] text-[#8DAAC0]">
+                {shipXp}/{xpToNext} XP
+              </span>
+            </div>
             <button
               type="button"
+              data-testid="builder-dna-btn"
+              title={`Обмен ДНК (${stage2DnaReserve} ДНК)`}
               onClick={() => {
                 spaceAudio.playClick();
                 onOpenDnaConverter();
               }}
-              className="flex items-center gap-1 text-[#54B878] hover:text-[#89F0B0] font-semibold cursor-pointer"
+              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#16312D] hover:bg-[#1E443E] border border-[#4ADE80]/50 text-[10px] font-display font-bold text-[#89F0B0] cursor-pointer"
             >
-              <Dna className="w-3 h-3" />
-              <span>Обмен ДНК ({stage2DnaReserve})</span>
+              <Dna className="w-3 h-3 shrink-0" />
+              <span>ДНК → ✦</span>
             </button>
           </div>
-        </div>
-
-        <div
-          className={`rounded-xl p-3 border space-y-2 ${
-            isOverBudget
-              ? 'bg-[#2E191B] border-[#E87A30]'
-              : 'bg-[#122230] border-[#54B878]/45'
-          }`}
-        >
-          <div className="flex items-center justify-between">
-            <span className="font-display font-bold text-xs uppercase tracking-wide text-[#B4D0E2]">
-              Очки сборки
-            </span>
-            <span
-              data-testid="builder-budget-readout"
-              className={`hud-num font-extrabold text-sm ${
-                isOverBudget ? 'text-[#FF7D59]' : 'text-[#F5C242]'
-              }`}
-            >
-              {computedStats.buildCost} / {buildBudget}
-            </span>
-          </div>
-
-          <div className="h-2 w-full rounded-full bg-[#0A141D] overflow-hidden">
+          <div className="h-1.5 rounded-full bg-[#0A141D] overflow-hidden">
             <div
-              className="h-full rounded-full transition-all duration-200"
+              className="h-full bg-gradient-to-r from-[#38BDF8] to-[#F5C242] transition-all"
               style={{
-                width: `${budgetUsagePct}%`,
-                backgroundColor: isOverBudget ? '#E85D3F' : budgetUsagePct > 88 ? '#F5C242' : '#54B878',
+                width: `${Math.min(100, Math.round((shipXp / Math.max(1, xpToNext)) * 100))}%`,
               }}
             />
           </div>
-
-          <div className="flex items-center justify-between text-[11px]">
-            {isOverBudget ? (
-              <span className="text-[#FF8D70] font-semibold flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                Превышение: +{Math.abs(budgetRemaining)} очк.
-              </span>
-            ) : (
-              <span className="text-[#69D18F] font-semibold">
-                Свободно: {budgetRemaining} очк.
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={resetBalancedBuild}
-              className="text-[10px] text-[#8ECAE6] hover:text-white underline cursor-pointer"
-            >
-              Сброс в баланс
-            </button>
-          </div>
         </div>
 
-        <div className="space-y-2 flex-1">
-          <div className="flex items-center justify-between">
-            <span className="font-display font-bold text-xs uppercase tracking-wide text-[#8ECAE6]">
-              Характеристики
-            </span>
-            <span className="text-[10px] text-[#7E9DB3]">% от макс. класса</span>
-          </div>
-
+        {/* Центр: 4 компактные полоски статов */}
+        <div className="space-y-2">
           {statRows.map((row) => {
             const Icon = row.icon;
+            const pct = Math.max(8, Math.min(100, Math.round((row.value / row.max) * 100)));
             return (
-              <div key={row.label} className="space-y-0.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="flex items-center gap-1.5 text-[#B4CEE0]">
+              <div key={row.label} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 font-display font-semibold text-[#CFE4F2]">
                     <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: row.color }} />
                     <span>{row.label}</span>
                   </span>
-                  <span className="hud-num font-bold text-[#EAF4FA]">
-                    {row.value}
-                    {row.suffix}{' '}
-                    <span className="text-[10px] font-semibold" style={{ color: row.color }}>
-                      ({row.pct}%)
-                    </span>
-                  </span>
+                  <span className="hud-num font-extrabold text-[#EAF4FA]">{row.value}</span>
                 </div>
-                <div className="h-2 w-full rounded-full bg-[#0E1A24] overflow-hidden relative">
+                <div className="h-1.5 rounded-full bg-[#0C1720] overflow-hidden">
                   <div
                     className="h-full rounded-full transition-all duration-200"
-                    style={{ width: `${row.pct}%`, backgroundColor: row.color }}
-                  />
-                  <div
-                    className="absolute top-0 bottom-0 w-px bg-white/20"
-                    style={{ left: '30%' }}
-                    aria-hidden="true"
-                  />
-                  <div
-                    className="absolute top-0 bottom-0 w-px bg-white/20"
-                    style={{ left: '50%' }}
-                    aria-hidden="true"
+                    style={{ width: `${pct}%`, backgroundColor: row.color }}
                   />
                 </div>
               </div>
@@ -1116,263 +957,68 @@ export const ShipBuilder: React.FC<ShipBuilderProps> = ({
           })}
         </div>
 
-        {/* Карточка прокачки «Десантный отсек (X/6 мест)» */}
-        {(() => {
-          const crewLvl = Math.max(1, Math.min(4, tech.crewBayLevel ?? 1));
-          const crewCap = getShipCrewCapacity(crewLvl);
-          const nextCrew = crewLvl < 4 ? CREW_BAY_LEVELS[crewLvl + 1] : null;
-          const canUpgradeCrew = nextCrew?.upgradeCost
-            ? canAffordCost(money, resources, nextCrew.upgradeCost)
-            : false;
-          const aliveReady = Math.min(squadCount, crewCap);
-          return (
-            <div
-              data-testid="builder-crew-bay-card"
-              className="rounded-xl bg-[#11202D] border border-[#54B878]/45 p-2.5 space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Users className="w-3.5 h-3.5 text-[#54B878] shrink-0" />
-                  <span className="font-display font-bold text-xs text-[#EAF4FA] truncate">
-                    Десантный отсек ({crewCap}/6 мест)
-                  </span>
-                </div>
-                <span className="hud-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#142D24] text-[#54B878] border border-[#54B878]/50 shrink-0">
-                  Ур.{crewLvl}/4
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#9BB9CE]">На борту:</span>
-                <span
-                  data-testid="builder-crew-readout"
-                  className={`hud-num font-bold ${
-                    aliveReady < crewCap ? 'text-[#F5C242]' : 'text-[#54B878]'
-                  }`}
-                >
-                  Десант: {aliveReady}/{crewCap}
-                </span>
-              </div>
-
-              {aliveReady < crewCap && (
-                <div className="text-[10px] text-[#F5C242] leading-snug">
-                  Слетайте на родную планету, чтобы добрать бойцов
-                </div>
-              )}
-
-              {nextCrew && nextCrew.upgradeCost ? (
-                <div className="pt-1.5 border-t border-white/10 space-y-1.5">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="text-[10px] text-[#A8C4D8]">
-                      Ур.{nextCrew.level}: до {nextCrew.capacity} бойцов
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="builder-upgrade-crew-bay-btn"
-                      disabled={!canUpgradeCrew}
-                      onClick={() => {
-                        spaceAudio.playVictory();
-                        onUpgradeCrewBay();
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[10px] shrink-0 cursor-pointer"
-                    >
-                      Улучшить
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    <span
-                      className={`hud-num text-[9px] font-bold px-1.5 py-0.5 rounded border ${
-                        money >= nextCrew.upgradeCost.money
-                          ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
-                          : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
-                      }`}
-                    >
-                      {nextCrew.upgradeCost.money} Д.
-                    </span>
-                    {RESOURCE_TYPES.map((rk) => {
-                      const req = nextCrew.upgradeCost?.resources[rk] || 0;
-                      if (req <= 0) return null;
-                      const meta = RESOURCE_META[rk];
-                      const enough = (resources[rk] || 0) >= req;
-                      return (
-                        <span
-                          key={rk}
-                          className="hud-num text-[9px] font-semibold px-1 py-0.5 rounded border"
-                          style={{
-                            backgroundColor: enough ? meta.bgColor : 'rgba(120, 32, 32, 0.35)',
-                            borderColor: enough ? `${meta.color}88` : '#F05D5E',
-                            color: enough ? meta.color : '#FF9496',
-                          }}
-                        >
-                          {meta.shortName} {req}
-                        </span>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1 text-[10px] text-[#54B878] font-semibold pt-0.5">
-                  <CheckCircle2 className="w-3 h-3 shrink-0" />
-                  <span>Максимум: 6 бойцов в отряде</span>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* Карточка прокачки «Припасы десанта: X/3 еды» */}
-        {(() => {
-          const foodLvl = Math.max(1, Math.min(3, tech.foodBayLevel ?? 1));
-          const foodCharges = getShipFoodCharges(foodLvl);
-          const nextFood = foodLvl < 3 ? FOOD_BAY_LEVELS[foodLvl + 1] : null;
-          const canUpgradeFood = nextFood?.upgradeCost
-            ? canAffordCost(money, resources, nextFood.upgradeCost)
-            : false;
-          return (
-            <div
-              data-testid="builder-food-bay-card"
-              className="rounded-xl bg-[#11202D] border border-[#F5C242]/45 p-2.5 space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Utensils className="w-3.5 h-3.5 text-[#F5C242] shrink-0" />
-                  <span
-                    data-testid="builder-food-readout"
-                    className="font-display font-bold text-xs text-[#EAF4FA] truncate"
-                  >
-                    Припасы десанта: {foodCharges}/3 еды
-                  </span>
-                </div>
-                <span className="hud-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#2A2212] text-[#F5C242] border border-[#F5C242]/50 shrink-0">
-                  Ур.{foodLvl}/3
-                </span>
-              </div>
-
-              <div className="text-[10px] text-[#9BB9CE] leading-snug">
-                Полевой паёк на наземную высадку: {foodCharges}{' '}
-                {foodCharges === 1 ? 'порция' : 'порции'}
-              </div>
-
-              {nextFood && nextFood.upgradeCost ? (
-                <div className="pt-1.5 border-t border-white/10 space-y-1.5">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="text-[10px] text-[#A8C4D8]">
-                      Ур.{nextFood.level}: {nextFood.charges} порции еды
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="builder-upgrade-food-bay-btn"
-                      disabled={!canUpgradeFood}
-                      onClick={() => {
-                        spaceAudio.playVictory();
-                        onUpgradeFoodBay();
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-[#276B4B] hover:bg-[#31855E] disabled:bg-[#233443] disabled:text-[#7D97AB] text-white font-display font-bold text-[10px] shrink-0 cursor-pointer"
-                    >
-                      Улучшить
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    <span
-                      className={`hud-num text-[9px] font-bold px-1.5 py-0.5 rounded border ${
-                        money >= nextFood.upgradeCost.money
-                          ? 'bg-[#252112] border-[#F5C242]/50 text-[#F5C242]'
-                          : 'bg-[#2E191B] border-[#F05D5E]/60 text-[#FF8D8E]'
-                      }`}
-                    >
-                      {nextFood.upgradeCost.money} Д.
-                    </span>
-                    {RESOURCE_TYPES.map((rk) => {
-                      const req = nextFood.upgradeCost?.resources[rk] || 0;
-                      if (req <= 0) return null;
-                      const meta = RESOURCE_META[rk];
-                      const enough = (resources[rk] || 0) >= req;
-                      return (
-                        <span
-                          key={rk}
-                          className="hud-num text-[9px] font-semibold px-1 py-0.5 rounded border"
-                          style={{
-                            backgroundColor: enough ? meta.bgColor : 'rgba(120, 32, 32, 0.35)',
-                            borderColor: enough ? `${meta.color}88` : '#F05D5E',
-                            color: enough ? meta.color : '#FF9496',
-                          }}
-                        >
-                          {meta.shortName} {req}
-                        </span>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1 text-[10px] text-[#54B878] font-semibold pt-0.5">
-                  <CheckCircle2 className="w-3 h-3 shrink-0" />
-                  <span>Максимум: 3 порции еды на высадку</span>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* Сводка спецмодулей: Запас топлива, Ракеты [4]/[R] и Терраформ-пушки */}
-        <div className="rounded-xl bg-[#11202D] border border-[#48BFE3]/25 p-2.5 grid grid-cols-3 gap-1.5 text-center">
-          <div>
-            <div className="text-[9px] text-[#7E9DB3] uppercase">Бак Ур.{tech.fuelTankLevel}</div>
-            <div className="hud-num text-xs font-bold text-[#48BFE3]">
-              {getFuelTankCapacity(tech.fuelTankLevel)} ед.
-            </div>
+        {/* Низ: 2×2 сетка установленных систем + кнопка Снаряжение и апгрейды */}
+        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+          <div className="rounded-lg bg-[#101D28] border border-[#F5C242]/30 px-2 py-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[#9AB6CA] font-medium">
+              <Fuel className="w-3 h-3 text-[#F5C242] shrink-0" />
+              <span>Бак</span>
+            </span>
+            <span className="hud-num font-bold text-[#F5C242]">Ур.{tech.fuelTankLevel}</span>
           </div>
-          <div>
-            <div className="text-[9px] text-[#7E9DB3] uppercase">Ракеты [4]</div>
-            <div className="hud-num text-xs font-bold text-[#E87A30]">
-              {inventory.missilesCount} шт
-            </div>
+          <div className="rounded-lg bg-[#101D28] border border-[#FF7D45]/30 px-2 py-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[#9AB6CA] font-medium">
+              <Crosshair className="w-3 h-3 text-[#FF7D45] shrink-0" />
+              <span>Ракеты</span>
+            </span>
+            <span className="hud-num font-bold text-[#FF9B6A]">{inventory.missilesCount}</span>
           </div>
-          <div>
-            <div className="text-[9px] text-[#7E9DB3] uppercase">Т/А пушки</div>
-            <div className="hud-num text-xs font-bold text-[#54B878]">
-              Ур.{tech.thermoGunLevel}/{tech.atmoGunLevel}
-            </div>
+          <div className="rounded-lg bg-[#101D28] border border-[#4ADE80]/30 px-2 py-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[#9AB6CA] font-medium">
+              <Users className="w-3 h-3 text-[#4ADE80] shrink-0" />
+              <span>Десант</span>
+            </span>
+            <span className="hud-num font-bold text-[#89F0B0]">
+              {activeCrew}/{crewCap}
+            </span>
+          </div>
+          <div className="rounded-lg bg-[#101D28] border border-[#38BDF8]/30 px-2 py-1.5 flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[#9AB6CA] font-medium">
+              <Utensils className="w-3 h-3 text-[#F5C242] shrink-0" />
+              <span>Еда</span>
+            </span>
+            <span className="hud-num font-bold text-[#F5C242]">{foodCharges}/3</span>
           </div>
         </div>
 
-        <div className="border-t border-[#48BFE3]/25 pt-2 text-[10px] text-[#83A2B8] space-y-0.5 leading-snug">
-          <div className="text-[#C4DCEB] font-semibold">
-            Капитан Ур.{heroLevel} (из Этапа 2) · Десант:{' '}
-            {Math.min(squadCount, getShipCrewCapacity(tech.crewBayLevel))}/
-            {getShipCrewCapacity(tech.crewBayLevel)}
-          </div>
-          <div>
-            Пассивные бонусы: +{captainBonuses.warpRangeBonus} пк варп · +{captainBonuses.armorBonus}{' '}
-            броня · ×{captainBonuses.terraformingSpeedMult} терраформ.
-          </div>
-        </div>
+        <button
+          type="button"
+          data-testid="builder-open-shop-btn"
+          onClick={() => {
+            spaceAudio.playClick();
+            onOpenShop();
+          }}
+          className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#1A3347] hover:bg-[#234560] border border-[#48BFE3]/55 hover:border-[#F5C242] text-[#EAF4FA] font-display font-bold text-xs transition-colors cursor-pointer"
+        >
+          <Settings className="w-4 h-4 text-[#F5C242] shrink-0" />
+          <span>Снаряжение и апгрейды</span>
+        </button>
       </aside>
 
-      {/* Нижняя панель действий ангара (без возврата на космодром) */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-4 z-20 flex justify-center px-4">
-        <div className="pointer-events-auto hud-panel rounded-2xl px-4 py-2.5 flex items-center gap-3">
-          <button
-            type="button"
-            disabled={isOverBudget}
-            onClick={() => {
-              if (isOverBudget) return;
-              spaceAudio.playWarp();
-              onLaunchToSpace();
-            }}
-            className={`flex items-center gap-2 px-5 py-2 rounded-xl border text-sm font-display font-bold whitespace-nowrap shadow-lg transition-all ${
-              isOverBudget
-                ? 'bg-[#3A2220] border-[#E87A30]/50 text-[#F29C78] cursor-not-allowed'
-                : 'bg-[#E87A30] hover:bg-[#F38C45] border-[#F5C242] text-white cursor-pointer'
-            }`}
-          >
-            <Rocket className="w-4 h-4" />
-            <span>
-              {isOverBudget
-                ? `Уменьшите детали (−${Math.abs(budgetRemaining)} очк.)`
-                : 'Взлёт в космос!'}
-            </span>
-          </button>
-        </div>
+      {/* НИЖНЯЯ КНОПКА ЗАПУСКА В КОСМОС */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-5 z-20 flex justify-center">
+        <button
+          type="button"
+          data-testid="launch-space-btn"
+          onClick={() => {
+            spaceAudio.playWarp();
+            onLaunchToSpace();
+          }}
+          className="pointer-events-auto flex items-center gap-2.5 px-7 py-3 rounded-2xl bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white font-display font-extrabold text-sm shadow-2xl transition-transform hover:scale-[1.03] cursor-pointer"
+        >
+          <Rocket className="w-4 h-4" />
+          <span>Взлёт в космос!</span>
+        </button>
       </div>
     </div>
   );

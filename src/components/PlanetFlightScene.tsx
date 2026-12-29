@@ -60,11 +60,11 @@ import {
   getColonyUpgradeCost,
   getEcosystemMiningBonusPct,
   getEcosystemMiningBonusSec,
+  getEffectiveCrewCapacity,
   getFuelTankCapacity,
   getLaserSpec,
   getMissileSpec,
   getNextResourceCountdownSec,
-  getShipCrewCapacity,
   getShipFoodCharges,
   getThermoGunSpec,
 } from '../core/spaceEconomy';
@@ -150,6 +150,7 @@ interface PlanetFlightSceneProps {
   inventory: SpaceInventory;
   tech: ShipTechLevels;
   squadCount: number;
+  isCoopActive?: boolean;
   factionRelations: FactionRelationsMap;
   hudVisibility: HudVisibilityMode;
   onUpdatePlanet: (updater: (prev: PlanetData) => PlanetData) => void;
@@ -273,6 +274,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   inventory,
   tech,
   squadCount,
+  isCoopActive = false,
   factionRelations,
   hudVisibility,
   onUpdatePlanet,
@@ -806,9 +808,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         );
         if (nextT > prevT) {
           callbacksRef.current.onGrantShipXp(80, 20);
-          callbacksRef.current.onNotify(
-            `Био-уровень повышен до T${nextT}! (+80 XP кораблю, +20 очк. сборки)`,
-          );
+          callbacksRef.current.onNotify(`Био-уровень повышен до T${nextT}! (+80 XP)`);
         }
         return {
           ...prev,
@@ -1126,8 +1126,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         : `испытание «${tplMeta.name}» (${tplMeta.biomeLabel})${clearBadge ? ` · ${clearBadge}` : ''}`;
       onNotify(
         isFirstScan
-          ? `Сканирование: ${sizeMeta.label}, ресурс «${resMeta.name}», ${trialInfo} (+75 XP, +15 очк. сборки)`
-          : `Скан: ${sizeMeta.label}, ресурс «${resMeta.name}», T${p.tScore}, ${trialInfo}`,
+          ? `Скан: ${sizeMeta.shortLabel} · ${resMeta.shortName} · ${trialInfo} (+75 XP)`
+          : `Скан: ${sizeMeta.shortLabel} · ${resMeta.shortName} · T${p.tScore}`,
       );
       return;
     }
@@ -1212,7 +1212,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         onAddRelic(best.name);
         onAddMoney(320);
         onGrantShipXp(90, 25);
-        onNotify(`Сокровище «${best.name}» на борту! (+320 Денег, +90 XP, +25 очк. сборки)`);
+        onNotify(`Сокровище «${best.name}» (+✦ 320, +90 XP)`);
       } else if (best.kind === 'flora' || best.kind === 'creature' || best.kind === 'native') {
         onAddCargo({
           kind: best.kind,
@@ -1425,9 +1425,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           },
         ],
       }));
-      onNotify(
-        `Колония основана на ${p.name}! Начата добыча «${resMeta.name}» (+120 XP, +30 очк. сборки).`,
-      );
+      onNotify(`Колония на ${p.name}: добыча ${resMeta.shortName} (+120 XP)`);
     }
   }, [
     onUpdatePlanet,
@@ -3018,7 +3016,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     callbacksRef.current.onAddResource('purple', 1);
                     callbacksRef.current.onGrantShipXp(170, 35);
                     callbacksRef.current.onNotify(
-                      `Усиленная вышка «${ent.name}» уничтожена! (+680 Д., +4 рес., +1 Квант, +170 XP, +35 очк. сборки)`,
+                      `Вышка «${ent.name}» уничтожена (+✦ 680, +4 рес., +1 Квант, +170 XP)`,
                     );
                   } else if (isWildPlanet) {
                     spawnExplosionRef.current(tPos, '#FF8C1A', 1.85);
@@ -3026,7 +3024,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     callbacksRef.current.onAddResource(curPlanet.resourceType, 2);
                     callbacksRef.current.onGrantShipXp(90, 15);
                     callbacksRef.current.onNotify(
-                      `Заброшенная вышка «${ent.name}» уничтожена! (+300 Д., +2 рес., +90 XP, +15 очк. сборки)`,
+                      `Вышка «${ent.name}» уничтожена (+✦ 300, +2 рес., +90 XP)`,
                     );
                   } else {
                     spawnExplosionRef.current(tPos, '#FF7D45', 1.6);
@@ -3773,20 +3771,16 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             </span>
           </div>
 
-          <div className="bg-[#101E2A] rounded-xl px-2.5 py-1.5 border border-[#48BFE3]/25 space-y-1 text-[10px]">
-            <div className="flex items-center justify-between text-[#CFE4F2] hud-num">
-              <span>Флора {planet.floraSlots}/3</span>
-              <span>Животн. {planet.creatureSlots}/3</span>
-              <span>Жители {planet.nativeSlots ?? 0}/2</span>
-            </div>
-            <div className="text-[#89F0B0] font-semibold">
-              Бонус добычи: −{ecoBonusSec}с/цикл (+{ecoBonusPct}%)
-            </div>
+          <div className="bg-[#101E2A] rounded-xl px-2.5 py-1.5 border border-[#48BFE3]/25 flex items-center justify-between text-[10px] hud-num">
+            <span className="text-[#CFE4F2]">
+              Фл.{planet.floraSlots}/3 · Зв.{planet.creatureSlots}/3 · Ж.{planet.nativeSlots ?? 0}/2
+            </span>
+            <span className="text-[#89F0B0] font-bold">−{ecoBonusSec}с</span>
           </div>
 
           {deployableCargo.length === 0 ? (
-            <div className="text-[11px] text-[#9AB6CA] bg-[#12202C] rounded-xl p-2.5 text-center">
-              Трюм пуст. Соберите растения, животных или местных жителей Лучом захвата [2].
+            <div className="text-[11px] text-[#9AB6CA] bg-[#12202C] rounded-xl p-2 text-center">
+              Трюм пуст · соберите лучом [2]
             </div>
           ) : (
             <div className="max-h-[196px] overflow-y-auto space-y-1.5 pr-0.5">
@@ -3849,8 +3843,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             </div>
           )}
 
-          <div className="text-[10px] text-[#8DAAC0] leading-tight">
-            Кликните ЛКМ по планете, чтобы высадить выбранный вид (стабилизирует климат и ускоряет добычу).
+          <div className="text-[10px] text-[#8DAAC0] text-center">
+            ЛКМ по планете — высадить
           </div>
         </aside>
       )}
@@ -3953,41 +3947,33 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             )}
           </div>
 
-          <div className="text-[11px] bg-[#101E2A] rounded-xl px-2.5 py-2 space-y-1 border border-[#48BFE3]/25">
+          <div className="text-[11px] bg-[#101E2A] rounded-xl px-2.5 py-1.5 space-y-0.5 border border-[#48BFE3]/25">
             {activeTool === 6 ? (
               tech.thermoGunLevel > 0 ? (
                 <>
                   <div className="flex justify-between text-[#EAF4FA]">
-                    <span>{thermoSpec.name}</span>
+                    <span className="truncate">Термо Ур.{tech.thermoGunLevel}</span>
                     <span className="hud-num font-bold text-[#F5C242]">
                       {Math.round(inventory.thermoSeconds)}с
                     </span>
                   </div>
-                  <div className="text-[10px] text-[#8DAAC0]">
-                    Зажмите ЛКМ по планете · ПКМ меняет ±
-                  </div>
+                  <div className="text-[10px] text-[#8DAAC0]">ЛКМ луч · ПКМ ±</div>
                 </>
               ) : (
-                <div className="text-[#FF9E8A] text-[10px]">
-                  Пушка не установлена — купите Термо-луч в магазине!
-                </div>
+                <div className="text-[#FF9E8A] text-[10px]">Не куплена</div>
               )
             ) : tech.atmoGunLevel > 0 ? (
               <>
                 <div className="flex justify-between text-[#EAF4FA]">
-                  <span>{atmoSpec.name}</span>
+                  <span className="truncate">Атмо Ур.{tech.atmoGunLevel}</span>
                   <span className="hud-num font-bold text-[#54B878]">
                     {Math.round(inventory.atmoSeconds)}с
                   </span>
                 </div>
-                <div className="text-[10px] text-[#8DAAC0]">
-                  Зажмите ЛКМ по планете · ПКМ меняет ±
-                </div>
+                <div className="text-[10px] text-[#8DAAC0]">ЛКМ луч · ПКМ ±</div>
               </>
             ) : (
-              <div className="text-[#FF9E8A] text-[10px]">
-                Пушка не установлена — купите Атмо-генератор в магазине!
-              </div>
+              <div className="text-[#FF9E8A] text-[10px]">Не куплена</div>
             )}
           </div>
 
@@ -3999,7 +3985,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
             }}
             className="w-full py-1.5 rounded-xl bg-[#192F41] hover:bg-[#23415A] border border-[#48BFE3]/40 text-[11px] font-display font-semibold text-[#8ECAE6] cursor-pointer"
           >
-            Магазин пушек и топлива лучей
+            Магазин пушек
           </button>
         </aside>
       )}
@@ -4020,7 +4006,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               </div>
 
               <div className="flex items-center justify-between text-[10px] text-[#9AB6CA]">
-                <span className="flex items-center gap-1" style={{ color: resMeta.color }}>
+                <span
+                  className="flex items-center gap-1 font-semibold"
+                  style={{ color: resMeta.color }}
+                  title={resMeta.name}
+                >
                   <span
                     className="w-2 h-2 rounded-full"
                     style={{ backgroundColor: resMeta.color }}
@@ -4029,7 +4019,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                 </span>
                 <span className="hud-num flex items-center gap-1 text-[#CFE4F2]">
                   <Clock className="w-3 h-3 text-[#48BFE3]" />
-                  {harvestableWhole >= planet.storageCap ? 'Склад полон' : `+1 через ${nextResourceCountdown}`}
+                  {harvestableWhole >= planet.storageCap ? 'Полон' : nextResourceCountdown}
                 </span>
               </div>
 
@@ -4037,9 +4027,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                 data-testid="colony-biosphere-bonus"
                 className="flex items-center justify-between text-[10px] px-2 py-1 rounded-lg bg-[#101F2B] border border-[#54B878]/30 hud-num"
               >
-                <span className="text-[#9EC7B2]">
-                  Цикл {formatCountdownMMSS(fullCycleSec)}
-                </span>
+                <span className="text-[#9EC7B2]">{formatCountdownMMSS(fullCycleSec)}</span>
                 <span className="text-[#89F0B0] font-bold">
                   Фл.{planet.floraSlots} · Зв.{planet.creatureSlots} · −{ecoBonusSec}с
                 </span>
@@ -4068,7 +4056,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                       spaceAudio.playBuildStage();
                       onUpgradeColony();
                     }}
-                    title={`Улучшить колонию до Ур.${colonyLevel + 1}: ${nextColonyUpgradeCost.money} Д.${
+                    title={`Ур.${colonyLevel + 1}: ✦ ${nextColonyUpgradeCost.money}${
                       Object.entries(nextColonyUpgradeCost.resources)
                         .filter(([, amt]) => (amt || 0) > 0)
                         .map(
@@ -4096,7 +4084,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                   className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-[#262112] hover:bg-[#362E18] border border-[#F5C242]/60 text-[#F5C242] font-display font-bold text-[11px] cursor-pointer"
                 >
                   <Fuel className="w-3.5 h-3.5" />
-                  <span>Дозаправка бака (бесплатно)</span>
+                  <span>Заправка 100%</span>
                 </button>
               )}
             </div>
@@ -4120,7 +4108,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
 
           {/* Компактная сводка десанта и припасов перед высадкой */}
           {(() => {
-            const crewCap = getShipCrewCapacity(tech.crewBayLevel ?? 1);
+            const crewCap = getEffectiveCrewCapacity(tech.crewBayLevel ?? 1, isCoopActive);
             const foodCharges = getShipFoodCharges(tech.foodBayLevel ?? 1);
             const aliveReady = Math.min(squadCount, crewCap);
             const hasFreeSeats = aliveReady < crewCap;
@@ -4153,9 +4141,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                   </div>
                 </div>
                 {hasFreeSeats && (
-                  <div className="text-[10px] text-[#F5C242] leading-snug">
-                    Слетайте на родную планету, чтобы добрать бойцов
-                  </div>
+                  <div className="text-[10px] text-[#F5C242]">Добор на родной базе</div>
                 )}
               </div>
             );
@@ -4186,13 +4172,13 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               <span>
                 {isDescending
                   ? planet.isHomeworld
-                    ? 'Посадка на базу...'
-                    : 'Спуск капсулы...'
+                    ? 'Посадка...'
+                    : 'Спуск...'
                   : isQuestOnCooldown
-                    ? `Повторная высадка через ${formatCountdownMMSS(questCooldownRemainingSec)}`
+                    ? `КД ${formatCountdownMMSS(questCooldownRemainingSec)}`
                     : planet.isHomeworld
-                      ? 'Сесть на родную планету (База / Нанять отряд)'
-                      : `Высадиться: ${planetTemplateMeta.name} (${planetTemplateMeta.biomeLabel})`}
+                      ? 'Родная база (Нанять отряд)'
+                      : `Высадка: ${planetTemplateMeta.name}`}
               </span>
               {planetClearBadge && !isDescending && (
                 <span

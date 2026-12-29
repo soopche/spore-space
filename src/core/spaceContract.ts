@@ -56,6 +56,14 @@ export interface Stage2SquadTransfer {
   upgradeTier?: number; // 0..3
 }
 
+export type CoopRole = 'host' | 'client';
+
+export interface CoopSessionInfo {
+  roomCode: string;
+  role: CoopRole;
+  playerName: string;
+}
+
 /** Пакет, который Игра 2 передаёт в #dna= при взлёте с космодрома (eraIndex === 6) */
 export interface Stage2ToSpacePayload {
   source: 'evo_shore_stage2';
@@ -72,6 +80,7 @@ export interface Stage2ToSpacePayload {
   pearls?: number;
   eraIndex: number;
   squad: Stage2SquadTransfer[];
+  coop?: CoopSessionInfo | null;
   room?: string | null;
   isHost?: boolean;
   playerName?: string | null;
@@ -147,6 +156,7 @@ export interface SpaceToAdventureMission {
     heroPartsSnapshot?: unknown[];
   };
   squad: Stage2SquadTransfer[];
+  coop?: CoopSessionInfo | null;
   room?: string | null;
   isHost?: boolean;
   playerName?: string | null;
@@ -188,6 +198,12 @@ export interface AdventureToSpaceResult {
   kills?: number;
   /** Обновлённые данные капитана при возврате с родной базы (status === 'home_resupply') */
   hero?: AdventureHeroUpdate;
+  /** Кооп-поля формата Сайта 2 (room 10–99, isHost, playerName) */
+  room?: string | null;
+  isHost?: boolean;
+  playerName?: string | null;
+  /** Активная кооп-комната при сквозном возврате с Сайта 2/4 */
+  coop?: CoopSessionInfo | null;
 }
 
 // ============================================================================

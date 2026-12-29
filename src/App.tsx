@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Rocket, Play, ExternalLink, X } from 'lucide-react';
+import { Rocket, Play, ExternalLink, X, Users, Radio, PlusCircle } from 'lucide-react';
 import {
   AdventureToSpaceResult,
   CargoItem,
@@ -14,7 +14,6 @@ import {
   computeShipStats,
   findPlanetInGalaxy,
   getPlanetQuestCooldownRemainingSec,
-  getShipBuildBudget,
   grantShipProgress,
   isNativeBrowserFullscreen,
 } from './core/spaceContract';
@@ -38,11 +37,15 @@ import {
   convertStage2DnaToMoney,
   formatCountdownMMSS,
   getColonyUpgradeCost,
+  getEffectiveCrewCapacity,
   getFuelTankCapacity,
   getRefuelCost,
-  getShipModuleUnlockCost,
+  getShipPartBuyPrice,
   harvestPlanetStorage,
   makeModuleUnlockKey,
+  sellAllRelics,
+  sellDuplicateRelics,
+  sellOneRelic,
   spendCost,
 } from './core/spaceEconomy';
 import {
@@ -74,6 +77,14 @@ import { DnaConverterModal } from './components/DnaConverterModal';
 import { DiplomacyModal } from './components/DiplomacyModal';
 import { EquipmentShopPanel } from './components/EquipmentShopPanel';
 import { spaceAudio } from './core/audioEngine';
+import {
+  COOP_MAX_PLAYERS,
+  CoopClientSnapshot,
+  CoopLocationInfo,
+  SpaceCoopClient,
+  isValidRoomCode,
+  normalizeRoomCode,
+} from './multiplayer/spaceCoop';
 
 type ScreenState = 'title' | 'playing';
 type ToastState = { message: string; tone: 'info' | 'error' } | null;
@@ -110,6 +121,50 @@ export default function App() {
   );
   const [showDnaModal, setShowDnaModal] = useState(false);
   const [showShopModal, setShowShopModal] = useState(false);
+  const [showCoopPanel, setShowCoopPanel] = useState(false);
+  const [titleMode, setTitleMode] = useState<'solo' | 'coop'>(() =>
+    INITIAL_BOOT.initialCoopSession ? 'coop' : 'solo',
+  );
+  const [titleCoopSaveChoice, setTitleCoopSaveChoice] = useState<'continue' | 'new'>(() =>
+    INITIAL_BOOT.hasExistingSave ? 'continue' : 'new',
+  );
+  const [titlePilotName, setTitlePilotName] = useState<string>(
+    () =>
+      INITIAL_BOOT.initialCoopSession?.playerName ||
+      INITIAL_BOOT.save.playerName ||
+      INITIAL_BOOT.save.species ||
+      'Пилот',
+  );
+  const [titleRoomCode, setTitleRoomCode] = useState<string>(
+    () => INITIAL_BOOT.initialCoopSession?.roomCode || '',
+  );
+  const [titleCoopError, setTitleCoopError] = useState<string | null>(null);
+  const [coopSnapshot, setCoopSnapshot] = useState<CoopClientSnapshot>(() => ({
+    status: INITIAL_BOOT.initialCoopSession ? 'connecting' : 'disconnected',
+    session: INITIAL_BOOT.initialCoopSession,
+    peerId: '',
+    hostPeerId: INITIAL_BOOT.initialCoopSession?.role === 'host' ? 'self_init' : null,
+    isHost: INITIAL_BOOT.initialCoopSession?.role === 'host',
+    pingMs: null,
+    maxPlayers: COOP_MAX_PLAYERS,
+    peers: INITIAL_BOOT.initialCoopSession
+      ? [
+          {
+            peerId: 'self_init',
+            playerName: INITIAL_BOOT.initialCoopSession.playerName,
+            joinedAt: Date.now(),
+            preferHost: INITIAL_BOOT.initialCoopSession.role === 'host',
+            role: INITIAL_BOOT.initialCoopSession.role,
+            location: 'Орбита',
+            mode: INITIAL_BOOT.initialMode,
+            lastSeen: Date.now(),
+            isSelf: true,
+          },
+        ]
+      : [],
+    brokerUrl: null,
+    error: null,
+  }));
   const [diplomacyFactionId, setDiplomacyFactionId] = useState<SpaceFactionId | null | undefined>(
     undefined,
   );
@@ -119,12 +174,15 @@ export default function App() {
   } | null>(() => INITIAL_BOOT.initialMissionResultModal);
   const [devBossWaveTrigger, setDevBossWaveTrigger] = useState(0);
 
+  const isCoopActive = Boolean(coopSnapshot.session);
+
   const toastTimerRef = useRef<number>(0);
   const autoFullscreenTriedRef = useRef<boolean>(false);
   const bootFxAppliedRef = useRef<boolean>(false);
   const modeRef = useRef<SpaceGameMode>(mode);
   const escHoldTimerRef = useRef<number>(0);
   const escHoldTriggeredRef = useRef<boolean>(false);
+  const coopClientRef = useRef<SpaceCoopClient | null>(null);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -270,11 +328,11 @@ export default function App() {
     }
   }, [save, mode, screen]);
 
-  // Синхронизация document.body.dataset.state
+  // Синхронизация document.body.dataset.state (в коопе мир никогда не переходит в paused)
   useEffect(() => {
     document.body.dataset.state =
-      screen === 'title' ? 'title' : paused ? 'paused' : 'playing';
-  }, [screen, paused]);
+      screen === 'title' ? 'title' : paused && !isCoopActive ? 'paused' : 'playing';
+  }, [screen, paused, isCoopActive]);
 
   const shipStats = useMemo(() => {
     const active = save ?? createDefaultTestSave();
@@ -297,9 +355,92 @@ export default function App() {
     return save.galaxy.find((s) => s.id === save.currentSystemId) ?? save.galaxy[0] ?? null;
   }, [save]);
 
-  // Медленная пассивная добыча ресурсов колониями игрока (1 тик/сек для живого таймера MM:SS, без быстрого регена топлива!)
+  const coopLocationInfo = useMemo<CoopLocationInfo>(() => {
+    if (mode === 'galaxy') {
+      return {
+        location: 'Карта Галактики',
+        mode,
+        systemId: save?.currentSystemId,
+      };
+    }
+    if (mode === 'ship_builder') {
+      return {
+        location: 'Редактор корабля',
+        mode,
+        systemId: save?.currentSystemId,
+      };
+    }
+    return {
+      location: currentPlanet ? `Орбита · ${currentPlanet.name}` : 'Орбита',
+      mode,
+      systemId: save?.currentSystemId,
+      planetId: currentPlanet?.id,
+    };
+  }, [mode, currentPlanet, save?.currentSystemId]);
+
+  // Жизненный цикл MQTT кооп-клиента (автоподключение при наличии комнаты в URL или sessionStorage)
   useEffect(() => {
-    if (screen !== 'playing' || paused) return;
+    const client = new SpaceCoopClient({
+      onChange: (snap) => setCoopSnapshot(snap),
+    });
+    coopClientRef.current = client;
+
+    if (INITIAL_BOOT.initialCoopSession) {
+      client.reconnectSession(INITIAL_BOOT.initialCoopSession, {
+        location: currentPlanet ? `Орбита · ${currentPlanet.name}` : 'Орбита',
+        mode: INITIAL_BOOT.initialMode,
+        systemId: INITIAL_BOOT.save.currentSystemId,
+        planetId: INITIAL_BOOT.save.currentPlanetId,
+      });
+    } else {
+      setCoopSnapshot(client.getSnapshot());
+    }
+
+    return () => {
+      client.destroy();
+      if (coopClientRef.current === client) {
+        coopClientRef.current = null;
+      }
+    };
+    // Инициализируем ровно один раз на монтировании (локация обновляется отдельным эффектом)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Обновление текущей локации пилота в presence-топике
+  useEffect(() => {
+    coopClientRef.current?.updateLocation(coopLocationInfo);
+  }, [coopLocationInfo]);
+
+  const handleCreateCoopRoom = useCallback(
+    (pilotName: string) => {
+      const client = coopClientRef.current;
+      if (!client) return;
+      const session = client.createRoom(pilotName, coopLocationInfo);
+      notify(`Кооп-комната ${session.roomCode} создана! Поделитесь кодом с друзьями.`, 5000);
+    },
+    [coopLocationInfo, notify],
+  );
+
+  const handleJoinCoopRoom = useCallback(
+    (roomCode: string, pilotName: string) => {
+      const client = coopClientRef.current;
+      if (!client) return;
+      const session = client.joinRoom(roomCode, pilotName, coopLocationInfo, 'client');
+      if (session) {
+        notify(`Вход в кооп-комнату ${session.roomCode}…`, 4500);
+      }
+    },
+    [coopLocationInfo, notify],
+  );
+
+  const handleLeaveCoopRoom = useCallback(() => {
+    coopClientRef.current?.leaveRoom();
+    notify('Вы вышли из кооп-комнаты (Соло-режим).', 4000);
+  }, [notify]);
+
+  // Медленная пассивная добыча ресурсов колониями игрока (1 тик/сек для живого таймера MM:SS, без паузы в коопе!)
+  useEffect(() => {
+    if (screen !== 'playing' || (paused && !isCoopActive)) return;
     const id = window.setInterval(() => {
       setSave((prev) => {
         if (!prev) return prev;
@@ -313,7 +454,7 @@ export default function App() {
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [screen, paused]);
+  }, [screen, paused, isCoopActive]);
 
   const startNewEmpire = useCallback(() => {
     spaceAudio.playBuildStage();
@@ -338,10 +479,49 @@ export default function App() {
     (document.activeElement as HTMLElement | null)?.blur?.();
   }, [save]);
 
-  // Короткое нажатие Esc: закрывает открытую модалку или переключает Паузу
+  const launchEmpireForCoop = useCallback(() => {
+    if (hasExistingSave && titleCoopSaveChoice === 'continue') {
+      continueEmpire();
+    } else {
+      startNewEmpire();
+    }
+  }, [hasExistingSave, titleCoopSaveChoice, continueEmpire, startNewEmpire]);
+
+  const handleTitleCoopCreate = useCallback(() => {
+    setTitleCoopError(null);
+    launchEmpireForCoop();
+    const client = coopClientRef.current;
+    if (!client) return;
+    const session = client.createRoom(titlePilotName, coopLocationInfo);
+    notify(`Комната #${session.roomCode} создана! Поделитесь кодом с друзьями (2–4 игрока).`, 5000);
+  }, [launchEmpireForCoop, titlePilotName, coopLocationInfo, notify]);
+
+  const handleTitleCoopJoin = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const code = normalizeRoomCode(titleRoomCode);
+      if (!isValidRoomCode(code)) {
+        setTitleCoopError('Введите 2-значный код комнаты (от 10 до 99).');
+        return;
+      }
+      setTitleCoopError(null);
+      launchEmpireForCoop();
+      const client = coopClientRef.current;
+      if (!client) return;
+      const session = client.joinRoom(code, titlePilotName, coopLocationInfo, 'client');
+      if (session) {
+        notify(`Вход в комнату #${session.roomCode}…`, 4500);
+      }
+    },
+    [titleRoomCode, launchEmpireForCoop, titlePilotName, coopLocationInfo, notify],
+  );
+
+  // Короткое нажатие Esc: закрывает открытую модалку или переключает меню
   const handleShortEscape = useCallback(() => {
     if (missionResultModal) {
       setMissionResultModal(null);
+    } else if (showCoopPanel) {
+      setShowCoopPanel(false);
     } else if (showDnaModal) {
       setShowDnaModal(false);
     } else if (showShopModal) {
@@ -351,7 +531,7 @@ export default function App() {
     } else {
       setPaused((p) => !p);
     }
-  }, [missionResultModal, showDnaModal, showShopModal, diplomacyFactionId]);
+  }, [missionResultModal, showCoopPanel, showDnaModal, showShopModal, diplomacyFactionId]);
 
   // Глобальные горячие клавиши:
   // - В DOM fullscreen удержание Esc 1.0 сек выходит из полного экрана, а короткое нажатие закрывает модалку / Паузу
@@ -369,7 +549,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (screen === 'title') {
-        if (e.code === 'Enter' || e.code === 'Space') {
+        if (titleMode === 'solo' && (e.code === 'Enter' || e.code === 'Space')) {
           e.preventDefault();
           if (hasExistingSave) continueEmpire();
           else startNewEmpire();
@@ -432,6 +612,7 @@ export default function App() {
     hasExistingSave,
     continueEmpire,
     startNewEmpire,
+    titleMode,
     handleShortEscape,
     unlockEscapeKey,
     cycleHudVisibility,
@@ -457,30 +638,29 @@ export default function App() {
   const handleUnlockShipModule = useCallback(
     (category: ShipModuleCategory, option: ShipModuleOption): boolean => {
       if (!save) return false;
-      const cost = getShipModuleUnlockCost(category, option);
-      if (!cost) return true;
+      const price = getShipPartBuyPrice(category, option);
       const key = makeModuleUnlockKey(category, option.id);
-      if (save.unlockedModules.includes(key)) return true;
+      if (price <= 0 || save.unlockedModules.includes(key)) return true;
 
-      const paid = spendCost(save.money, save.resources, cost);
-      if (!paid) {
-        notify(`Недостаточно Денег или ресурсов для открытия «${option.name}»!`);
+      if (save.money < price) {
+        notify(`Нужно ✦ ${price} для покупки «${option.name}»`);
         return false;
       }
 
       setSave((prev) => {
         if (!prev) return prev;
-        const p2 = spendCost(prev.money, prev.resources, cost);
-        if (!p2) return prev;
-        return {
+        if (prev.unlockedModules.includes(key) || prev.money < price) return prev;
+        const nextMoney = Math.max(0, Math.round(prev.money - price));
+        const nextSave: SpaceSaveState = {
           ...prev,
-          money: p2.nextMoney,
-          credits: p2.nextMoney,
-          resources: p2.nextResources,
+          money: nextMoney,
+          credits: nextMoney,
           unlockedModules: [...prev.unlockedModules, key],
         };
+        saveSpaceSave(nextSave);
+        return nextSave;
       });
-      notify(`Открыт чертёж модуля: «${option.name}»!`);
+      notify(`Куплена деталь «${option.name}» (−✦ ${price})`);
       return true;
     },
     [save, notify],
@@ -687,6 +867,10 @@ export default function App() {
     setSave((prev) => {
       if (!prev) return prev;
       const curLvl = Math.max(1, Math.min(4, prev.tech.crewBayLevel ?? 1));
+      if (isCoopActive && getEffectiveCrewCapacity(curLvl, true) >= 3) {
+        notify('Лимит коопа: до 3 бойцов в отряде.');
+        return prev;
+      }
       if (curLvl >= 4) return prev;
       const nextSpec = CREW_BAY_LEVELS[curLvl + 1];
       if (!nextSpec?.upgradeCost) return prev;
@@ -695,8 +879,9 @@ export default function App() {
         notify('Недостаточно Денег или ресурсов для улучшения Десантного отсека.');
         return prev;
       }
+      const nextEffectiveCap = getEffectiveCrewCapacity(nextSpec.level, isCoopActive);
       notify(
-        `Установлен ${nextSpec.name}: отряд до ${nextSpec.capacity} бойцов! Слетайте на родную планету, чтобы добрать бойцов.`,
+        `Установлен ${nextSpec.name}: отряд до ${nextEffectiveCap} бойцов! Слетайте на родную планету, чтобы добрать бойцов.`,
         6000,
       );
       const nextState: SpaceSaveState = {
@@ -710,7 +895,7 @@ export default function App() {
       saveSpaceSave({ ...nextState, lastMode: modeRef.current });
       return nextState;
     });
-  }, [notify]);
+  }, [isCoopActive, notify]);
 
   const handleUpgradeFoodBay = useCallback(() => {
     setSave((prev) => {
@@ -737,6 +922,63 @@ export default function App() {
         tech: { ...prev.tech, foodBayLevel: nextSpec.level },
       };
       saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+      return nextState;
+    });
+  }, [notify]);
+
+  const handleSellOneRelic = useCallback(
+    (relicName: string) => {
+      setSave((prev) => {
+        if (!prev) return prev;
+        const res = sellOneRelic(prev.relics, relicName);
+        if (res.soldCount <= 0) return prev;
+        const nextMoney = prev.money + res.moneyGained;
+        const nextState: SpaceSaveState = {
+          ...prev,
+          money: nextMoney,
+          credits: nextMoney,
+          relics: res.nextRelics,
+        };
+        saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+        notify(`Продано: ${relicName} (+${res.moneyGained} ✦)`);
+        return nextState;
+      });
+    },
+    [notify],
+  );
+
+  const handleSellDuplicateRelics = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const res = sellDuplicateRelics(prev.relics);
+      if (res.soldCount <= 0) return prev;
+      const nextMoney = prev.money + res.moneyGained;
+      const nextState: SpaceSaveState = {
+        ...prev,
+        money: nextMoney,
+        credits: nextMoney,
+        relics: res.nextRelics,
+      };
+      saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+      notify(`Продано дублей: ${res.soldCount} шт. (+${res.moneyGained} ✦)`);
+      return nextState;
+    });
+  }, [notify]);
+
+  const handleSellAllRelics = useCallback(() => {
+    setSave((prev) => {
+      if (!prev) return prev;
+      const res = sellAllRelics(prev.relics);
+      if (res.soldCount <= 0) return prev;
+      const nextMoney = prev.money + res.moneyGained;
+      const nextState: SpaceSaveState = {
+        ...prev,
+        money: nextMoney,
+        credits: nextMoney,
+        relics: res.nextRelics,
+      };
+      saveSpaceSave({ ...nextState, lastMode: modeRef.current });
+      notify(`Проданы все реликвии: ${res.soldCount} шт. (+${res.moneyGained} ✦)`);
       return nextState;
     });
   }, [notify]);
@@ -979,7 +1221,7 @@ export default function App() {
         45,
       );
       notify(
-        `ПЛАНЕТА «${pName}» ЗАХВАЧЕНА! Цитадель перешла под контроль вашей империи (+750 Д., +5 ${RESOURCE_META[resType].shortName}, +240 XP, +45 очк. сборки)!`,
+        `ПЛАНЕТА «${pName}» ЗАХВАЧЕНА! (+✦ 750, +5 ${RESOURCE_META[resType].shortName}, +240 XP)`,
         6500,
       );
       return progressed.nextSave;
@@ -1003,7 +1245,7 @@ export default function App() {
             55,
           );
           notify(
-            `БОСС-ФЛАГМАН «${name}» УНИЧТОЖЕН! (+1150 Д., +6 ${RESOURCE_META[planetResource].shortName}, +3 Квант, +55 очк. сборки)`,
+            `БОСС «${name}» УНИЧТОЖЕН! (+✦ 1150, +6 ${RESOURCE_META[planetResource].shortName}, +3 Квант, +280 XP)`,
             6000,
           );
           return progressed.nextSave;
@@ -1021,7 +1263,7 @@ export default function App() {
             25,
           );
           notify(
-            `Уничтожен крейсер «${name}»! (+420 Д., +3 ${RESOURCE_META[planetResource].shortName}, +25 очк. сборки)`,
+            `Сбит крейсер «${name}»! (+✦ 420, +3 ${RESOURCE_META[planetResource].shortName}, +130 XP)`,
           );
           return progressed.nextSave;
         }
@@ -1245,13 +1487,7 @@ export default function App() {
         const { nextSave, leveledUp } = grantShipProgress(prev, xp, bonusBuildPts);
         if (leveledUp) {
           spaceAudio.playVictory();
-          const nextBudget = getShipBuildBudget(
-            nextSave.shipLevel,
-            nextSave.shipBuildBonusPoints,
-          );
-          notify(
-            `Новый уровень корабля: Ур.${nextSave.shipLevel}! Бюджет сборки вырос до ${nextBudget} очк.`,
-          );
+          notify(`Новый уровень корабля: Ур.${nextSave.shipLevel}!`);
         }
         return nextSave;
       });
@@ -1289,7 +1525,7 @@ export default function App() {
     setMode('planet_flight');
   }, []);
 
-  // Мост высадки в Игру 2 (#mission=): приключение или визит на Родную базу (mode: 'home_visit')
+  // Мост высадки в Игру 2/4 (#mission=): приключение или визит на Родную базу (mode: 'home_visit')
   const handleTriggerStage2Landing = useCallback(() => {
     if (!save || !currentPlanet) return;
     const cooldownSec = getPlanetQuestCooldownRemainingSec(currentPlanet);
@@ -1300,15 +1536,20 @@ export default function App() {
     const savedState: SpaceSaveState = { ...save, lastMode: 'planet_flight' };
     saveSpaceSave(savedState);
 
+    if (coopSnapshot.session) {
+      // Уведомляем оставшихся в Сайте 3 пилотов, чтобы хост мгновенно перешёл дальше (sessionStorage сохраняем!)
+      coopClientRef.current?.notifyTransitionAway();
+    }
+
     const origin = window.location.origin;
     const returnUrl = origin;
     const mission = currentPlanet.isHomeworld
-      ? buildHomeVisitMission(savedState, currentPlanet, returnUrl)
-      : buildAdventureMission(savedState, currentPlanet, returnUrl);
+      ? buildHomeVisitMission(savedState, currentPlanet, returnUrl, coopSnapshot.session)
+      : buildAdventureMission(savedState, currentPlanet, returnUrl, coopSnapshot.session);
     const targetUrl = buildStage2MissionUrl(mission, origin);
 
     window.location.assign(targetUrl);
-  }, [save, currentPlanet, notify]);
+  }, [save, currentPlanet, coopSnapshot.session, notify]);
 
   // ============================================================================
   // Dev-инструменты
@@ -1387,8 +1628,7 @@ export default function App() {
       if (!prev) return prev;
       const nextLevel = (prev.shipLevel || 1) + 1;
       const nextBonus = (prev.shipBuildBonusPoints || 0) + 75;
-      const nextBudget = getShipBuildBudget(nextLevel, nextBonus);
-      notify(`Dev: Корабль Ур.${nextLevel}! Бюджет сборки: ${nextBudget} очк.`);
+      notify(`Dev: Корабль Ур.${nextLevel}!`);
       return {
         ...prev,
         shipLevel: nextLevel,
@@ -1523,34 +1763,204 @@ export default function App() {
               </svg>
             </div>
 
-            <div className="flex flex-col items-center gap-3 pb-4">
-              <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-3">
-                {hasExistingSave && (
-                  <button
-                    type="button"
-                    data-start="true"
-                    onClick={continueEmpire}
-                    className="flex items-center gap-2.5 px-7 py-3.5 rounded-2xl bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white font-display font-extrabold text-base shadow-2xl transition-transform hover:scale-[1.02] cursor-pointer"
-                  >
-                    <Play className="w-5 h-5 fill-current" />
-                    <span>Продолжить экспедицию</span>
-                  </button>
-                )}
-
+            <div className="flex flex-col items-center gap-3 pb-3">
+              {/* Переключатель режимов в стиле Сайта 2: [ Одиночная ] | [ Кооператив (MQTT) ] */}
+              <div
+                role="tablist"
+                aria-label="Режим игры"
+                className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl hud-panel-solid border border-[#48BFE3]/40 shadow-xl"
+              >
                 <button
                   type="button"
-                  data-start={hasExistingSave ? undefined : 'true'}
-                  onClick={startNewEmpire}
-                  className={`flex items-center gap-2.5 px-7 py-3.5 rounded-2xl font-display font-extrabold text-base shadow-2xl transition-transform hover:scale-[1.02] cursor-pointer ${
-                    hasExistingSave
-                      ? 'hud-panel-solid hover:border-[#F5C242] text-[#EAF4FA]'
-                      : 'bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white'
+                  role="tab"
+                  aria-selected={titleMode === 'solo'}
+                  data-testid="title-mode-solo"
+                  onClick={() => {
+                    spaceAudio.playClick();
+                    setTitleMode('solo');
+                    setTitleCoopError(null);
+                  }}
+                  className={`px-4 py-2 rounded-xl font-display font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    titleMode === 'solo'
+                      ? 'bg-[#E87A30] text-white shadow'
+                      : 'text-[#A9C4D8] hover:text-white hover:bg-[#192D3E]'
                   }`}
                 >
-                  <Rocket className="w-5 h-5" />
-                  <span>Новая космическая империя</span>
+                  <Rocket className="w-3.5 h-3.5" />
+                  <span>Одиночная</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={titleMode === 'coop'}
+                  data-testid="title-mode-coop"
+                  onClick={() => {
+                    spaceAudio.playClick();
+                    setTitleMode('coop');
+                    setTitleCoopError(null);
+                  }}
+                  className={`px-4 py-2 rounded-xl font-display font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    titleMode === 'coop'
+                      ? 'bg-[#1D5C8A] border border-[#48BFE3]/70 text-white shadow'
+                      : 'text-[#A9C4D8] hover:text-white hover:bg-[#192D3E]'
+                  }`}
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  <span>Кооператив (MQTT)</span>
                 </button>
               </div>
+
+              {titleMode === 'solo' ? (
+                <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-3">
+                  {hasExistingSave && (
+                    <button
+                      type="button"
+                      data-start="true"
+                      onClick={continueEmpire}
+                      className="flex items-center gap-2.5 px-7 py-3.5 rounded-2xl bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white font-display font-extrabold text-base shadow-2xl transition-transform hover:scale-[1.02] cursor-pointer"
+                    >
+                      <Play className="w-5 h-5 fill-current" />
+                      <span>Продолжить экспедицию</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-start={hasExistingSave ? undefined : 'true'}
+                    onClick={startNewEmpire}
+                    className={`flex items-center gap-2.5 px-7 py-3.5 rounded-2xl font-display font-extrabold text-base shadow-2xl transition-transform hover:scale-[1.02] cursor-pointer ${
+                      hasExistingSave
+                        ? 'hud-panel-solid hover:border-[#F5C242] text-[#EAF4FA]'
+                        : 'bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white'
+                    }`}
+                  >
+                    <Rocket className="w-5 h-5" />
+                    <span>Новая космическая империя</span>
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-testid="title-coop-card"
+                  className="pointer-events-auto w-full max-w-[430px] hud-panel-solid rounded-2xl p-4 border border-[#48BFE3]/50 shadow-2xl space-y-3"
+                >
+                  {/* Выбор сейва для входа в комнату (если сохранение есть) */}
+                  {hasExistingSave && (
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#48BFE3]/20">
+                      <span className="text-[11px] font-semibold text-[#9AB6CA] inline-flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-[#48BFE3]" />
+                        <span>Империя:</span>
+                      </span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-xl bg-[#0D1A26] border border-[#48BFE3]/25">
+                        <button
+                          type="button"
+                          data-testid="title-coop-save-continue"
+                          onClick={() => {
+                            spaceAudio.playClick();
+                            setTitleCoopSaveChoice('continue');
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-display font-bold transition-colors cursor-pointer ${
+                            titleCoopSaveChoice === 'continue'
+                              ? 'bg-[#1D4B43] text-[#89F0B0] border border-[#4ADE80]/50'
+                              : 'text-[#8DAAC0] hover:text-white'
+                          }`}
+                        >
+                          Продолжить сохранение
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="title-coop-save-new"
+                          onClick={() => {
+                            spaceAudio.playClick();
+                            setTitleCoopSaveChoice('new');
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-display font-bold transition-colors cursor-pointer ${
+                            titleCoopSaveChoice === 'new'
+                              ? 'bg-[#2A2212] text-[#F5C242] border border-[#F5C242]/50'
+                              : 'text-[#8DAAC0] hover:text-white'
+                          }`}
+                        >
+                          Новая империя
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Имя пилота */}
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="title-coop-pilot-name"
+                      className="block text-xs font-semibold text-[#A9C4D8]"
+                    >
+                      Ваше имя в комнате (2–4 игрока)
+                    </label>
+                    <input
+                      id="title-coop-pilot-name"
+                      data-testid="title-coop-name-input"
+                      type="text"
+                      maxLength={20}
+                      value={titlePilotName}
+                      onChange={(e) => setTitlePilotName(e.target.value)}
+                      placeholder="Пилот"
+                      className="w-full px-3 py-2 rounded-xl bg-[#0C1823] border border-[#48BFE3]/40 focus:border-[#F5C242] focus:outline-none text-sm font-semibold text-[#EAF4FA]"
+                    />
+                  </div>
+
+                  {/* Оранжевая кнопка «Создать комнату (10–99)» с бейджем «Хост» */}
+                  <button
+                    type="button"
+                    data-testid="title-coop-create-btn"
+                    onClick={handleTitleCoopCreate}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#E87A30] hover:bg-[#F38C45] border-2 border-[#F5C242] text-white font-display font-extrabold text-sm flex items-center justify-between gap-2 shadow-lg transition-transform hover:scale-[1.01] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <PlusCircle className="w-4 h-4 shrink-0" />
+                      <span>Создать комнату (10–99)</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-[#2A1708]/70 border border-[#F5C242]/70 text-[11px] font-bold text-[#FDE68A]">
+                      Хост
+                    </span>
+                  </button>
+
+                  {/* Строка «Войти по коду комнаты (10–99)» */}
+                  <div className="space-y-1 pt-0.5">
+                    <div className="text-xs font-semibold text-[#A9C4D8]">
+                      Войти по коду комнаты (10–99)
+                    </div>
+                    <form onSubmit={handleTitleCoopJoin} className="flex items-center gap-2">
+                      <input
+                        data-testid="title-coop-code-input"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={2}
+                        value={titleRoomCode}
+                        onChange={(e) => {
+                          setTitleRoomCode(normalizeRoomCode(e.target.value));
+                          if (titleCoopError) setTitleCoopError(null);
+                        }}
+                        placeholder="10–99"
+                        aria-label="Код комнаты (10–99)"
+                        className="w-24 px-3 py-2 rounded-xl bg-[#0C1823] border border-[#48BFE3]/45 focus:border-[#48BFE3] focus:outline-none text-center text-sm font-mono font-extrabold tracking-widest text-[#EAF4FA]"
+                      />
+                      <button
+                        type="submit"
+                        data-testid="title-coop-join-btn"
+                        className="flex-1 py-2 px-4 rounded-xl bg-[#1D5C8A] hover:bg-[#2574AE] border border-[#48BFE3]/80 text-white font-display font-bold text-sm shadow transition-colors cursor-pointer"
+                      >
+                        Войти в комнату
+                      </button>
+                    </form>
+                  </div>
+
+                  {titleCoopError && (
+                    <div
+                      data-testid="title-coop-error"
+                      className="text-xs font-semibold text-[#FCA5A5] bg-[#3B151A]/85 border border-[#EF4444]/50 rounded-xl px-3 py-1.5"
+                    >
+                      {titleCoopError}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="pointer-events-auto flex items-center gap-4 text-xs text-[#9AB6CA]">
                 <a
@@ -1570,33 +1980,22 @@ export default function App() {
         <>
           {mode === 'ship_builder' && (
             <ShipBuilder
-              species={save.species}
               appearance={save.appearance}
-              heroLevel={save.heroLevel}
               heroStats={save.stats}
               shipLevel={save.shipLevel}
               shipXp={save.shipXp}
-              shipBuildBonusPoints={save.shipBuildBonusPoints}
               shipConfig={save.shipConfig}
               money={save.money}
               stage2DnaReserve={save.stage2DnaReserve}
-              resources={save.resources}
               inventory={save.inventory}
               tech={save.tech}
               squadCount={save.squad.length}
+              isCoopActive={isCoopActive}
               unlockedModules={save.unlockedModules}
               onChangeShipConfig={handleChangeShipConfig}
               onUnlockModule={handleUnlockShipModule}
-              onBuyConsumable={handleBuyConsumable}
-              onUpgradeLaser={handleUpgradeLaser}
-              onUpgradeBooster={handleUpgradeBooster}
-              onUpgradeFuelTank={handleUpgradeFuelTank}
-              onUpgradeMissile={handleUpgradeMissile}
-              onUpgradeThermoGun={handleUpgradeThermoGun}
-              onUpgradeAtmoGun={handleUpgradeAtmoGun}
-              onUpgradeCrewBay={handleUpgradeCrewBay}
-              onUpgradeFoodBay={handleUpgradeFoodBay}
               onOpenDnaConverter={() => setShowDnaModal(true)}
+              onOpenShop={() => setShowShopModal(true)}
               onLaunchToSpace={() => setMode('planet_flight')}
             />
           )}
@@ -1615,6 +2014,7 @@ export default function App() {
               inventory={save.inventory}
               tech={save.tech}
               squadCount={save.squad.length}
+              isCoopActive={isCoopActive}
               factionRelations={save.factionRelations}
               hudVisibility={hudVisibility}
               onUpdatePlanet={handleUpdateCurrentPlanet}
@@ -1672,6 +2072,13 @@ export default function App() {
             isFullscreen={isFullscreen}
             toast={toast && toast.tone === 'info' ? toast.message : null}
             missionResult={missionResultModal}
+            coopSnapshot={coopSnapshot}
+            showCoopPanel={showCoopPanel}
+            defaultPilotName={save.playerName || save.species || 'Пилот'}
+            onToggleCoopPanel={() => setShowCoopPanel((v) => !v)}
+            onCreateCoopRoom={handleCreateCoopRoom}
+            onJoinCoopRoom={handleJoinCoopRoom}
+            onLeaveCoopRoom={handleLeaveCoopRoom}
             onChangeMode={setMode}
             onTogglePause={() => setPaused((p) => !p)}
             onCycleHudVisibility={cycleHudVisibility}
@@ -1682,6 +2089,9 @@ export default function App() {
               setDiplomacyFactionId(currentPlanet.factionId ?? currentSystem?.factionId ?? null)
             }
             onOpenShop={() => setShowShopModal(true)}
+            onSellOneRelic={handleSellOneRelic}
+            onSellDuplicateRelics={handleSellDuplicateRelics}
+            onSellAllRelics={handleSellAllRelics}
             onResetEmpire={handleResetEmpire}
             onReturnTitle={() => setScreen('title')}
             onDevAddCredits={handleDevAddCredits}
@@ -1734,16 +2144,14 @@ export default function App() {
               aria-modal="true"
               aria-label="Снаряжение и Строения"
             >
-              <div className="hud-panel-solid rounded-2xl w-full max-w-lg max-h-[86vh] flex flex-col overflow-hidden">
-                <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#48BFE3]/30">
-                  <div>
-                    <h2 className="font-display font-bold text-lg text-[#EAF4FA]">
-                      Снаряжение и Строения
-                    </h2>
-                    <p className="text-[11px] text-[#8DAAC0]">
-                      Топливные баки, ракеты, Термо/Атмо-пушки, лазеры, форсаж и расходники
-                    </p>
-                  </div>
+              <div
+                data-testid="equipment-shop-modal"
+                className="hud-panel-solid rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+              >
+                <div className="flex items-center justify-between px-5 py-3 border-b border-[#48BFE3]/30">
+                  <h2 className="font-display font-bold text-lg text-[#EAF4FA]">
+                    Снаряжение и Строения
+                  </h2>
                   <button
                     type="button"
                     aria-label="Закрыть магазин"
@@ -1753,12 +2161,13 @@ export default function App() {
                     <X className="w-5 h-5" />
                   </button>
                 </div>
-                <div className="p-5 overflow-y-auto">
+                <div className="p-4 overflow-y-auto">
                   <EquipmentShopPanel
                     money={save.money}
                     resources={save.resources}
                     inventory={save.inventory}
                     tech={save.tech}
+                    isCoopActive={isCoopActive}
                     onBuyConsumable={handleBuyConsumable}
                     onUpgradeLaser={handleUpgradeLaser}
                     onUpgradeBooster={handleUpgradeBooster}

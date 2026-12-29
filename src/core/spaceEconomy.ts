@@ -64,6 +64,14 @@ export const DEFAULT_TEST_DNA_RESERVE = 1500;
 export const MISSILE_COOLDOWN_SEC = 5.0;
 export const PLAYER_MISSILE_STUN_SEC = 1.0;
 
+/** Жёстко закреплённые цвета кружочков для 4 ресурсов (никогда не перекрашиваются при нехватке) */
+export const RESOURCE_DOT_COLORS: Record<ResourceType, string> = {
+  red: '#EF4444',
+  blue: '#38BDF8',
+  green: '#4ADE80',
+  purple: '#C084FC',
+};
+
 export const RESOURCE_META: Record<
   ResourceType,
   {
@@ -523,6 +531,17 @@ export function getFuelTankCapacity(level: number): number {
 export function getShipCrewCapacity(level = 1): number {
   const lvl = Math.floor(Number(level || 1));
   return Math.min(6, Math.max(3, 2 + lvl));
+}
+
+/**
+ * Эффективная вместимость десантного отсека:
+ * - Соло: 3 / 4 / 5 / 6 бойцов (Ур. 1..4)
+ * - Кооп: 1 / 2 / 3 бойца (Ур. 1 -> 1, Ур. 2 -> 2, Ур. 3+ -> 3, без учёта самого игрока)
+ */
+export function getEffectiveCrewCapacity(bayLevel = 1, isCoopActive = false): number {
+  if (!isCoopActive) return getShipCrewCapacity(bayLevel);
+  const lvl = Math.floor(Number(bayLevel || 1));
+  return Math.min(3, Math.max(1, lvl));
 }
 
 export interface CrewBayLevelSpec {
@@ -1108,6 +1127,146 @@ export function getShipModuleUnlockCost(
   }
 }
 
+/**
+ * Одноразовая цена покупки детали корабля в Редакторе строго за Деньги (✦).
+ * Стартовые детали Tier 1 бесплатны (0 ✦), Tier 2/3 покупаются 1 раз и навсегда.
+ */
+export function getShipPartBuyPrice(
+  category: ShipModuleCategory,
+  option: ShipModuleOption,
+): number {
+  const legacyCost = getShipModuleUnlockCost(category, option);
+  if (!legacyCost) return 0;
+  return Math.max(0, Math.round(legacyCost.money));
+}
+
 export function makeModuleUnlockKey(category: ShipModuleCategory, id: number): string {
   return `${category}:${id}`;
 }
+
+// ============================================================================
+// ГРУППИРОВКА И ПРОДАЖА РЕЛИКВИЙ (60 обычная / 100 редкая — детерминированно)
+// ============================================================================
+
+export interface RelicStack {
+  name: string;
+  count: number;
+  unitPrice: 60 | 100;
+  isRare: boolean;
+  duplicateCount: number;
+  duplicateValue: number;
+  totalValue: number;
+}
+
+/** Детерминированная цена продажи реликвии по названию: 60 (обычная) или 100 (редкая) */
+export function getRelicSellPrice(name: string): 60 | 100 {
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return 60;
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 3 === 0 ? 100 : 60;
+}
+
+/** Группирует одинаковые реликвии в стаки с подсчётом дублей и стоимости продажи */
+export function groupRelics(relics: string[]): RelicStack[] {
+  const order: string[] = [];
+  const counts = new Map<string, number>();
+
+  for (const raw of relics) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name) continue;
+    if (!counts.has(name)) {
+      order.push(name);
+      counts.set(name, 1);
+    } else {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+
+  return order.map((name) => {
+    const count = counts.get(name) ?? 1;
+    const unitPrice = getRelicSellPrice(name);
+    const duplicateCount = Math.max(0, count - 1);
+    return {
+      name,
+      count,
+      unitPrice,
+      isRare: unitPrice === 100,
+      duplicateCount,
+      duplicateValue: duplicateCount * unitPrice,
+      totalValue: count * unitPrice,
+    };
+  });
+}
+
+/** Продает ровно 1 экземпляр указанной реликвии */
+export function sellOneRelic(
+  relics: string[],
+  relicName: string,
+): { nextRelics: string[]; soldCount: number; moneyGained: number } {
+  const target = relicName.trim();
+  const idx = relics.findIndex((r) => typeof r === 'string' && r.trim() === target);
+  if (idx === -1) {
+    return { nextRelics: relics, soldCount: 0, moneyGained: 0 };
+  }
+  const nextRelics = [...relics.slice(0, idx), ...relics.slice(idx + 1)];
+  return {
+    nextRelics,
+    soldCount: 1,
+    moneyGained: getRelicSellPrice(target),
+  };
+}
+
+/** Продает все лишние копии реликвий, оставляя по 1 экземпляру каждого вида для коллекции */
+export function sellDuplicateRelics(
+  relics: string[],
+): { nextRelics: string[]; soldCount: number; moneyGained: number } {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  let soldCount = 0;
+  let moneyGained = 0;
+
+  for (const raw of relics) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name) continue;
+    if (!seen.has(name)) {
+      seen.add(name);
+      kept.push(name);
+    } else {
+      soldCount += 1;
+      moneyGained += getRelicSellPrice(name);
+    }
+  }
+
+  return {
+    nextRelics: soldCount > 0 ? kept : relics,
+    soldCount,
+    moneyGained,
+  };
+}
+
+/** Продает все реликвии сразу */
+export function sellAllRelics(
+  relics: string[],
+): { nextRelics: string[]; soldCount: number; moneyGained: number } {
+  let soldCount = 0;
+  let moneyGained = 0;
+  for (const raw of relics) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name) continue;
+    soldCount += 1;
+    moneyGained += getRelicSellPrice(name);
+  }
+  return {
+    nextRelics: [],
+    soldCount,
+    moneyGained,
+  };
+}
+
