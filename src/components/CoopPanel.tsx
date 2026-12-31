@@ -78,7 +78,7 @@ export const CoopPanel: React.FC<CoopPanelProps> = ({
       data-testid="coop-panel"
       role="dialog"
       aria-label="Кооператив"
-      className="pointer-events-auto fixed right-4 top-14 z-40 w-[336px] max-w-[92vw] hud-panel-solid rounded-2xl p-3.5 shadow-2xl border border-[#48BFE3]/45 space-y-3"
+      className="pointer-events-auto fixed right-4 lg:right-[348px] top-14 z-40 w-[336px] max-w-[92vw] hud-panel-solid rounded-2xl p-3.5 shadow-2xl border border-[#48BFE3]/45 space-y-3"
     >
       {/* Заголовок */}
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#48BFE3]/25">
@@ -235,47 +235,76 @@ export const CoopPanel: React.FC<CoopPanelProps> = ({
             </button>
           </div>
 
-          {/* Список пилотов (до 4) */}
+          {/* Список пилотов в комнате по всей экосистеме (Сайты 2, 3 и 4) */}
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[11px] text-[#9AB6CA] font-semibold px-0.5">
               <span className="inline-flex items-center gap-1">
                 <Users className="w-3.5 h-3.5 text-[#48BFE3]" />
-                <span>Пилоты в комнате</span>
+                <span>Игроки в комнате</span>
               </span>
               <span data-testid="coop-peer-count" className="hud-num font-bold text-[#EAF4FA]">
-                {snapshot.peers.length}/{snapshot.maxPlayers}
+                {(snapshot.roomPeers.length || snapshot.peers.length)}/{snapshot.maxPlayers}
               </span>
             </div>
 
             <div data-testid="coop-peers-list" className="space-y-1">
-              {snapshot.peers.map((peer) => (
-                <div
-                  key={peer.peerId}
-                  className="rounded-xl bg-[#112230] border border-[#48BFE3]/20 px-2.5 py-1.5 flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {peer.role === 'host' && (
-                        <Crown className="w-3 h-3 text-[#F5C242] shrink-0" />
-                      )}
-                      <span className="text-xs font-bold text-[#EAF4FA] truncate">
-                        {peer.playerName}
-                        {peer.isSelf ? ' (вы)' : ''}
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-[#8DAAC0] truncate">{peer.location}</div>
-                  </div>
-                  <span
-                    className={`text-[10px] font-display font-bold px-1.5 py-0.5 rounded-md border shrink-0 ${
-                      peer.role === 'host'
-                        ? 'bg-[#2B2514] border-[#F5C242]/50 text-[#F5C242]'
-                        : 'bg-[#122938] border-[#48BFE3]/40 text-[#48BFE3]'
-                    }`}
+              {(snapshot.roomPeers.length > 0
+                ? snapshot.roomPeers
+                : snapshot.peers.map((p) => ({
+                    peerId: p.peerId,
+                    playerName: p.playerName,
+                    site: 'space' as const,
+                    location: p.location,
+                    locationTag: p.mode === 'galaxy' ? 'Космос · Галактика' : `Космос · ${p.location.replace(/^Орбита[·:\s]*/i, '') || 'Орбита'}`,
+                    role: p.role,
+                    inSpace: true,
+                    isSelf: Boolean(p.isSelf),
+                    color: p.color || '#48BFE3',
+                    lastSeen: p.lastSeen,
+                  }))
+              ).map((peer) => {
+                const isHostPeer = peer.inSpace && peer.peerId === snapshot.hostPeerId;
+                return (
+                  <div
+                    key={peer.peerId}
+                    data-testid="coop-peer-row"
+                    className="rounded-xl bg-[#112230] border border-[#48BFE3]/20 px-2.5 py-1.5 flex items-center justify-between gap-2"
                   >
-                    {peer.role === 'host' ? 'Хост' : 'Пилот'}
-                  </span>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0 border border-white/30"
+                          style={{ backgroundColor: peer.color || '#48BFE3' }}
+                        />
+                        {isHostPeer && (
+                          <Crown className="w-3 h-3 text-[#F5C242] shrink-0" />
+                        )}
+                        <span className="text-xs font-bold text-[#EAF4FA] truncate">
+                          {peer.playerName}
+                          {peer.isSelf ? ' (вы)' : ''}
+                        </span>
+                      </div>
+                      <div
+                        data-testid="coop-peer-location"
+                        className="text-[10px] text-[#96BED6] truncate mt-0.5 pl-3.5"
+                      >
+                        {peer.locationTag}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-[10px] font-display font-bold px-1.5 py-0.5 rounded-md border shrink-0 ${
+                        isHostPeer
+                          ? 'bg-[#2B2514] border-[#F5C242]/50 text-[#F5C242]'
+                          : peer.inSpace
+                            ? 'bg-[#122938] border-[#48BFE3]/40 text-[#48BFE3]'
+                            : 'bg-[#1A2922] border-[#54B878]/45 text-[#89F0B0]'
+                      }`}
+                    >
+                      {isHostPeer ? 'Хост' : peer.inSpace ? 'Космос' : 'В сети'}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

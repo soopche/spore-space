@@ -134,6 +134,13 @@ import {
   stepSphericalFlight,
 } from '../core/flightPhysics';
 import type { HudVisibilityMode } from './SpaceHUD';
+import { AllyShipRenderRig } from '../three/allyShips';
+import {
+  type AllyActiveTool,
+  type AllyShipStatePacket,
+  type SharedWorldEvent,
+} from '../multiplayer/spaceWorldSync';
+import { COOP_STATE_SEND_INTERVAL_MS } from '../multiplayer/spaceCoop';
 
 export type PlanetToolId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
@@ -151,6 +158,10 @@ interface PlanetFlightSceneProps {
   tech: ShipTechLevels;
   squadCount: number;
   isCoopActive?: boolean;
+  remoteAlliesRef?: React.MutableRefObject<Map<string, AllyShipStatePacket>>;
+  incomingCombatEventsRef?: React.MutableRefObject<SharedWorldEvent[]>;
+  onEmitAllyState?: (packet: Omit<AllyShipStatePacket, 'peerId' | 'playerName'>) => void;
+  onEmitWorldEvent?: (event: SharedWorldEvent) => void;
   factionRelations: FactionRelationsMap;
   hudVisibility: HudVisibilityMode;
   onUpdatePlanet: (updater: (prev: PlanetData) => PlanetData) => void;
@@ -204,6 +215,16 @@ interface ScanLabelHud {
   id: string;
   label: string;
   color: string;
+  x: number;
+  y: number;
+}
+
+interface AllyLabelHud {
+  peerId: string;
+  name: string;
+  color: string;
+  hp: number;
+  maxHp: number;
   x: number;
   y: number;
 }
@@ -275,6 +296,10 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   tech,
   squadCount,
   isCoopActive = false,
+  remoteAlliesRef,
+  incomingCombatEventsRef,
+  onEmitAllyState,
+  onEmitWorldEvent,
   factionRelations,
   hudVisibility,
   onUpdatePlanet,
@@ -337,6 +362,7 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   const [missileCooldownSec, setMissileCooldownSec] = useState<number>(0);
   const [waveBanner, setWaveBanner] = useState<string | null>(null);
   const [scanLabels, setScanLabels] = useState<ScanLabelHud[]>([]);
+  const [allyLabels, setAllyLabels] = useState<AllyLabelHud[]>([]);
   const [liveClimate, setLiveClimate] = useState<{ temp: number; atmo: number }>({
     temp: planet.temperature,
     atmo: planet.atmosphere,
@@ -432,6 +458,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   devBossTriggerRef.current = devBossWaveTrigger;
   const consumedBossTriggerRef = useRef(0);
 
+  const isCoopActiveRef = useRef(isCoopActive);
+  isCoopActiveRef.current = isCoopActive;
+
   const callbacksRef = useRef({
     onUpdatePlanet,
     onAddMoney,
@@ -448,6 +477,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     onKillEnemyReward,
     onOpenDiplomacy,
     onNotify,
+    onEmitAllyState,
+    onEmitWorldEvent,
   });
   callbacksRef.current = {
     onUpdatePlanet,
@@ -465,6 +496,8 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     onKillEnemyReward,
     onOpenDiplomacy,
     onNotify,
+    onEmitAllyState,
+    onEmitWorldEvent,
   };
 
   // Внутренние ссылки 3D-сцены и боевой симуляции
@@ -535,6 +568,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     aaCooldown: number;
     beamTimer: number;
     laserVisualTimer: number;
+    missileVisualTimer: number;
+    lastMissileTargetPos: THREE.Vector3 | null;
+    allyStateTimer: number;
     impactTimer: number;
     hudSyncTimer: number;
     vitalsSyncTimer: number;
@@ -627,6 +663,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
     aaCooldown: 1.5,
     beamTimer: 0,
     laserVisualTimer: 0,
+    missileVisualTimer: 0,
+    lastMissileTargetPos: null,
+    allyStateTimer: 0,
     impactTimer: 0,
     hudSyncTimer: 0,
     vitalsSyncTimer: 0,
@@ -795,27 +834,34 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       callbacksRef.current.onConsumeBeamSeconds('atmo', usedAtmo);
     }
     if (Math.abs(dTemp) > 0.0005 || Math.abs(dAtmo) > 0.0005) {
-      const prevT = planetRef.current.tScore;
-      callbacksRef.current.onUpdatePlanet((prev) => {
-        const nextTemp = Number(clamp(prev.temperature + dTemp, -1, 1).toFixed(3));
-        const nextAtmo = Number(clamp(prev.atmosphere + dAtmo, -1, 1).toFixed(3));
-        const nextT = computePlanetTScore(
-          nextTemp,
-          nextAtmo,
-          prev.floraSlots,
-          prev.creatureSlots,
-          prev.nativeSlots ?? 0,
-        );
-        if (nextT > prevT) {
-          callbacksRef.current.onGrantShipXp(80, 20);
-          callbacksRef.current.onNotify(`Био-уровень повышен до T${nextT}! (+80 XP)`);
-        }
-        return {
-          ...prev,
-          temperature: nextTemp,
-          atmosphere: nextAtmo,
-          tScore: nextT,
-        };
+      const curPl = planetRef.current;
+      const prevT = curPl.tScore;
+      const nextTemp = Number(clamp(curPl.temperature + dTemp, -1, 1).toFixed(3));
+      const nextAtmo = Number(clamp(curPl.atmosphere + dAtmo, -1, 1).toFixed(3));
+      const nextT = computePlanetTScore(
+        nextTemp,
+        nextAtmo,
+        curPl.floraSlots,
+        curPl.creatureSlots,
+        curPl.nativeSlots ?? 0,
+      );
+      if (nextT > prevT) {
+        callbacksRef.current.onGrantShipXp(80, 20);
+        callbacksRef.current.onNotify(`Био-уровень повышен до T${nextT}! (+80 XP)`);
+      }
+      callbacksRef.current.onUpdatePlanet((prev) => ({
+        ...prev,
+        temperature: nextTemp,
+        atmosphere: nextAtmo,
+        tScore: nextT,
+      }));
+      callbacksRef.current.onEmitWorldEvent?.({
+        kind: 'planet_terraform',
+        systemId: curPl.systemId,
+        planetId: curPl.id,
+        temperature: nextTemp,
+        atmosphere: nextAtmo,
+        tScore: nextT,
       });
     }
   }, []);
@@ -824,11 +870,12 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
   flushTerraRef.current = flushPendingTerraforming;
 
   /** Спавн нарастающей волны орбитальных кораблей (Волна 1: 2 -> Волна 2: 3 -> ... -> Волна 5: 6, Крейсеры + Босс!) */
-  const spawnOrbitalWave = useCallback((waveNumber: number, announce = false, forceBoss = false) => {
-    const ref = sceneRefs.current;
-    const p = planetRef.current;
-    const enemyGroup = ref.enemyShipsGroup;
-    if (!enemyGroup) return;
+  const spawnOrbitalWave = useCallback(
+    (waveNumber: number, announce = false, forceBoss = false, broadcastWave = true) => {
+      const ref = sceneRefs.current;
+      const p = planetRef.current;
+      const enemyGroup = ref.enemyShipsGroup;
+      if (!enemyGroup) return;
 
     for (const [, mesh] of ref.enemyMeshes.entries()) {
       enemyGroup.remove(mesh);
@@ -936,6 +983,33 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         holder.position.set(eShip.pos.x, eShip.pos.y, eShip.pos.z);
         enemyGroup.add(holder);
         ref.enemyMeshes.set(eShip.id, holder);
+      }
+
+      if (broadcastWave && isCoopActiveRef.current) {
+        callbacksRef.current.onEmitWorldEvent?.({
+          kind: 'wave_sync',
+          planetId: p.id,
+          waveNumber,
+          totalWaves,
+          bannerText: banner,
+          ships: spawned.map((s) => ({
+            id: s.id,
+            kind:
+              s.shipClass === 'boss' || s.isBoss
+                ? 'boss_dreadnought'
+                : 'faction_fighter',
+            name: s.name,
+            color: col1,
+            hp: Math.ceil(s.hp),
+            maxHp: s.maxHp,
+            shield: Math.ceil(s.shield),
+            maxShield: s.maxShield,
+            lat: s.slotAngle,
+            lon: s.orbitPhase,
+            orbitAlt: s.preferredDist,
+            orbitSpeed: 1.0,
+          })),
+        });
       }
 
       if (announce) {
@@ -1082,6 +1156,9 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       ),
     );
 
+    ref.missileVisualTimer = 0.65;
+    ref.lastMissileTargetPos = aimPos.clone();
+
     callbacksRef.current.onNotify(
       `Торпеда ${mSpec.name} запущена! (урон ${mSpec.damage}, сплеш ${mSpec.blastRadius}м, оглушение ${mSpec.stunDurationSec}с)`,
     );
@@ -1207,6 +1284,15 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           e.id === best.id ? { ...e, collected: true } : e,
         ),
       }));
+      callbacksRef.current.onEmitWorldEvent?.({
+        kind: 'planet_terraform',
+        systemId: p.systemId,
+        planetId: p.id,
+        temperature: p.temperature,
+        atmosphere: p.atmosphere,
+        tScore: p.tScore,
+        collectedEntityId: best.id,
+      });
 
       if (best.kind === 'relic') {
         onAddRelic(best.name);
@@ -1277,6 +1363,27 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       const bonusSec = getEcosystemMiningBonusSec(nextFlora, nextCreatures, nextNatives);
       const bonusPct = getEcosystemMiningBonusPct(nextFlora, nextCreatures, nextNatives);
 
+      const entKind: PlanetSurfaceEntity['kind'] =
+        specimen.kind === 'flora'
+          ? 'flora'
+          : specimen.kind === 'native'
+            ? 'native'
+            : 'creature';
+      const plantedEntity: PlanetSurfaceEntity = {
+        id: `planted-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        kind: entKind,
+        name: specimen.name,
+        lat: deployLat,
+        lon: deployLon,
+        color: specimen.color,
+        secondaryColor: specimen.secondaryColor,
+        speciesType: specimen.speciesType,
+        sizeScale: specimen.sizeScale,
+        collected: false,
+        hp: 40,
+        maxHp: 40,
+      };
+
       onUpdatePlanet((prev) => {
         const nf = specimen.kind === 'flora' ? Math.min(3, prev.floraSlots + 1) : prev.floraSlots;
         const nc =
@@ -1288,12 +1395,6 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         const nTemp = Number((prev.temperature * 0.92).toFixed(3));
         const nAtmo = Number((prev.atmosphere * 0.92).toFixed(3));
         const nts = computePlanetTScore(nTemp, nAtmo, nf, nc, nn);
-        const entKind: PlanetSurfaceEntity['kind'] =
-          specimen.kind === 'flora'
-            ? 'flora'
-            : specimen.kind === 'native'
-              ? 'native'
-              : 'creature';
         return {
           ...prev,
           temperature: nTemp,
@@ -1302,24 +1403,20 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
           creatureSlots: nc,
           nativeSlots: nn,
           tScore: nts,
-          surfaceEntities: [
-            ...prev.surfaceEntities,
-            {
-              id: `planted-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              kind: entKind,
-              name: specimen.name,
-              lat: deployLat,
-              lon: deployLon,
-              color: specimen.color,
-              secondaryColor: specimen.secondaryColor,
-              speciesType: specimen.speciesType,
-              sizeScale: specimen.sizeScale,
-              collected: false,
-              hp: 40,
-              maxHp: 40,
-            },
-          ],
+          surfaceEntities: [...prev.surfaceEntities, plantedEntity],
         };
+      });
+      callbacksRef.current.onEmitWorldEvent?.({
+        kind: 'planet_terraform',
+        systemId: p.systemId,
+        planetId: p.id,
+        temperature: nextTempPreview,
+        atmosphere: nextAtmoPreview,
+        tScore: nextT,
+        floraSlots: nextFlora,
+        creatureSlots: nextCreatures,
+        nativeSlots: nextNatives,
+        addedEntity: plantedEntity,
       });
 
       if (nextT > p.tScore) {
@@ -1404,6 +1501,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       triggerBeamVisual('#F5C242', 0.85);
       onGrantShipXp(120, 30);
       const resMeta = RESOURCE_META[p.resourceType];
+      const nextColonyCount = p.colonyCount + 1;
+      const newColonyPoi = {
+        id: `col-${Date.now()}`,
+        kind: 'colony' as const,
+        name: `Колония #${nextColonyCount}`,
+        lat,
+        lon,
+        cleared: true,
+        hp: 260,
+        maxHp: 260,
+      };
       onUpdatePlanet((prev) => ({
         ...prev,
         owner: 'player',
@@ -1411,20 +1519,15 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         colonyCount: prev.colonyCount + 1,
         colonyLevel: Math.max(1, prev.colonyLevel || 1),
         lastCollectAt: Date.now(),
-        pois: [
-          ...prev.pois,
-          {
-            id: `col-${Date.now()}`,
-            kind: 'colony',
-            name: `Колония #${prev.colonyCount + 1}`,
-            lat,
-            lon,
-            cleared: true,
-            hp: 260,
-            maxHp: 260,
-          },
-        ],
+        pois: [...prev.pois, newColonyPoi],
       }));
+      callbacksRef.current.onEmitWorldEvent?.({
+        kind: 'colony_found',
+        systemId: p.systemId,
+        planetId: p.id,
+        colonyCount: nextColonyCount,
+        poi: newColonyPoi,
+      });
       onNotify(`Колония на ${p.name}: добыча ${resMeta.shortName} (+120 XP)`);
     }
   }, [
@@ -1721,6 +1824,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
 
     scene.add(shipRoot);
     sceneRefs.current.shipRoot = shipRoot;
+
+    // 3D-группа кораблей союзников в кооперативе (общие BufferGeometry, 60 FPS)
+    const allyGroup = new THREE.Group();
+    scene.add(allyGroup);
+    const allyRigs = new Map<string, AllyShipRenderRig>();
 
     // Световой конус луча захвата / сканера / высадки
     const beamMesh = new THREE.Mesh(
@@ -2929,6 +3037,16 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               const { nextShip, destroyed } = applyDamageToEnemyShip(eShip, proj.damage, stunSec);
               ref.enemyShips[si] = nextShip;
               if (destroyed) handleShipDestroyed(nextShip);
+              if (isCoopActiveRef.current) {
+                callbacksRef.current.onEmitWorldEvent?.({
+                  kind: 'enemy_ship_damage',
+                  planetId: curPlanet.id,
+                  shipId: eShip.id,
+                  damage: proj.damage,
+                  stunDurationSec: stunSec > 0 ? stunSec : undefined,
+                  killed: destroyed,
+                });
+              }
 
               // Сплеш-урон + оглушение 1с по области для ракет игрока!
               if (proj.isMissile && (proj.blastRadius ?? 0) > 0) {
@@ -2947,13 +3065,20 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                     o.pos.z - nextPos.z,
                   );
                   if (d <= blastR) {
-                    const splashRes = applyDamageToEnemyShip(
-                      o,
-                      Math.round(proj.damage * 0.65),
-                      stunSec,
-                    );
+                    const splashDmg = Math.round(proj.damage * 0.65);
+                    const splashRes = applyDamageToEnemyShip(o, splashDmg, stunSec);
                     ref.enemyShips[oi] = splashRes.nextShip;
                     if (splashRes.destroyed) handleShipDestroyed(splashRes.nextShip);
+                    if (isCoopActiveRef.current) {
+                      callbacksRef.current.onEmitWorldEvent?.({
+                        kind: 'enemy_ship_damage',
+                        planetId: curPlanet.id,
+                        shipId: o.id,
+                        damage: splashDmg,
+                        stunDurationSec: stunSec > 0 ? stunSec : undefined,
+                        killed: splashRes.destroyed,
+                      });
+                    }
                   }
                 }
               }
@@ -3055,6 +3180,17 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                       : e,
                   ),
                 }));
+                if (isCoopActiveRef.current) {
+                  callbacksRef.current.onEmitWorldEvent?.({
+                    kind: 'turret_damage',
+                    systemId: curPlanet.systemId,
+                    planetId: curPlanet.id,
+                    entityId: ent.id,
+                    damage: proj.damage,
+                    provoked: isWildPlanet ? true : ent.provoked,
+                    stunDurationSec: proj.isMissile ? (proj.stunDurationSec ?? 1.0) : undefined,
+                  });
+                }
                 break;
               }
             }
@@ -3100,6 +3236,15 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
                       x.id === poi.id ? { ...x, hp: Math.max(0, rem), cleared: false } : x,
                     ),
                   }));
+                  if (isCoopActiveRef.current) {
+                    callbacksRef.current.onEmitWorldEvent?.({
+                      kind: 'base_damage',
+                      systemId: curPlanet.systemId,
+                      planetId: curPlanet.id,
+                      poiId: poi.id,
+                      damage: effDamage,
+                    });
+                  }
                 }
                 break;
               }
@@ -3255,6 +3400,132 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         beamRing.visible = false;
       }
 
+      // 6b. Кооператив: входящие боевые события, 3D-корабли союзников и отправка 11 Гц /state
+      if (ref.missileVisualTimer > 0) {
+        ref.missileVisualTimer = Math.max(0, ref.missileVisualTimer - dt);
+      }
+
+      if (incomingCombatEventsRef && incomingCombatEventsRef.current.length > 0) {
+        const queued = incomingCombatEventsRef.current.splice(0, incomingCombatEventsRef.current.length);
+        for (const ev of queued) {
+          if (ev.kind === 'enemy_ship_damage' && ev.planetId === curPlanet.id) {
+            let idx = ref.enemyShips.findIndex((s) => s.alive && s.id === ev.shipId);
+            if (idx === -1) {
+              const suffix = ev.shipId.split('_').pop();
+              idx = ref.enemyShips.findIndex(
+                (s) => s.alive && suffix && s.id.split('_').pop() === suffix,
+              );
+            }
+            if (idx === -1) {
+              idx = ref.enemyShips.findIndex((s) => s.alive);
+            }
+            if (idx >= 0) {
+              const targetShip = ref.enemyShips[idx];
+              const stunSec = ev.stunDurationSec ?? 0;
+              const { nextShip, destroyed } = applyDamageToEnemyShip(targetShip, ev.damage, stunSec);
+              ref.enemyShips[idx] = nextShip;
+              if (stunSec > 0) {
+                spawnExplosionRef.current(
+                  new THREE.Vector3(targetShip.pos.x, targetShip.pos.y, targetShip.pos.z),
+                  '#38E8FF',
+                  1.6,
+                );
+              }
+              if (destroyed || ev.killed) {
+                ref.enemyShips[idx] = { ...nextShip, alive: false, hp: 0 };
+                handleShipDestroyed(ref.enemyShips[idx]);
+              }
+            }
+          } else if (ev.kind === 'turret_damage' && ev.planetId === curPlanet.id) {
+            if (ev.provoked) ref.provokedTurretIds.add(ev.entityId);
+            if (ev.stunDurationSec && ev.stunDurationSec > 0) {
+              ref.turretStunTimers.set(ev.entityId, ev.stunDurationSec);
+            }
+          } else if (ev.kind === 'wave_sync' && ev.planetId === curPlanet.id) {
+            const aliveNow = ref.enemyShips.filter((s) => s.alive).length;
+            if (ev.waveNumber > ref.waveState.currentWave || (aliveNow === 0 && ev.ships.length > 0)) {
+              spawnOrbitalWaveRef.current(ev.waveNumber, true, false, false);
+            }
+          }
+        }
+      }
+
+      if (remoteAlliesRef) {
+        const nowMs = Date.now();
+        const activeAllyIds = new Set<string>();
+        for (const [peerId, ally] of remoteAlliesRef.current.entries()) {
+          if (
+            ally.view === 'planet' &&
+            ally.planetId === curPlanet.id &&
+            nowMs - (ally.ts ?? nowMs) < 9500
+          ) {
+            activeAllyIds.add(peerId);
+            let rig = allyRigs.get(peerId);
+            if (!rig) {
+              rig = new AllyShipRenderRig(ally);
+              allyGroup.add(rig.root);
+              allyRigs.set(peerId, rig);
+            } else {
+              rig.applyPacket(ally);
+            }
+            rig.update(dt, elapsed);
+          }
+        }
+        for (const [peerId, rig] of allyRigs.entries()) {
+          if (!activeAllyIds.has(peerId)) {
+            allyGroup.remove(rig.root);
+            rig.dispose();
+            allyRigs.delete(peerId);
+          }
+        }
+      }
+
+      if (isCoopActiveRef.current && callbacksRef.current.onEmitAllyState && ref.shipRoot) {
+        ref.allyStateTimer += dt;
+        if (ref.allyStateTimer >= COOP_STATE_SEND_INTERVAL_MS / 1000) {
+          ref.allyStateTimer = 0;
+          let toolTag: AllyActiveTool = 'none';
+          let targetTuple: [number, number, number] | null = null;
+          if (holdingThermo || holdingAtmo) {
+            toolTag = 'terraform';
+            const tp = surfHits.length > 0 ? surfHits[0].point : _surfPos;
+            targetTuple = [tp.x, tp.y, tp.z];
+          } else if (ref.missileVisualTimer > 0 && ref.lastMissileTargetPos) {
+            toolTag = 'missile';
+            targetTuple = [
+              ref.lastMissileTargetPos.x,
+              ref.lastMissileTargetPos.y,
+              ref.lastMissileTargetPos.z,
+            ];
+          } else if (ref.laserVisualTimer > 0 && activeToolRef.current === 3) {
+            toolTag = 'laser';
+            const tp = ref.lockedTarget ? ref.lockedTarget.pos : ref.currentAimPoint;
+            targetTuple = [tp.x, tp.y, tp.z];
+          } else if (ref.beamTimer > 0) {
+            toolTag = 'beam';
+            const tp = ref.beamTargetPos ?? _surfPos;
+            targetTuple = [tp.x, tp.y, tp.z];
+          }
+          callbacksRef.current.onEmitAllyState({
+            color: shipConfigRef.current.primaryColor || '#48BFE3',
+            view: 'planet',
+            systemId: curPlanet.systemId,
+            planetId: curPlanet.id,
+            pos: [ref.shipRoot.position.x, ref.shipRoot.position.y, ref.shipRoot.position.z],
+            rot: [
+              ref.shipRoot.quaternion.x,
+              ref.shipRoot.quaternion.y,
+              ref.shipRoot.quaternion.z,
+              ref.shipRoot.quaternion.w,
+            ],
+            hp: Math.round(ref.vitals.hullHp + ref.vitals.shield),
+            maxHp: Math.round(ref.vitals.maxHullHp + ref.vitals.maxShield),
+            activeTool: toolTag,
+            targetPos: targetTuple,
+          });
+        }
+      }
+
       // 7. Синхронизация React HUD ~16 раз/с
       ref.hudSyncTimer += dt;
       if (ref.hudSyncTimer >= 0.06) {
@@ -3365,6 +3636,37 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
         } else {
           setScanLabels((prev) => (prev.length > 0 ? [] : prev));
         }
+
+        // Проекция имён и HP-полосок союзников над их 3D-кораблями
+        if (allyRigs.size > 0) {
+          const w = container.clientWidth;
+          const h = container.clientHeight;
+          const nextAllyHud: AllyLabelHud[] = [];
+          for (const rig of allyRigs.values()) {
+            _tmpVec.copy(rig.shipGroup.position);
+            if (_tmpVec.lengthSq() < 0.01) continue;
+            _tmpVec2.copy(_tmpVec).normalize();
+            if (_tmpVec2.dot(_up) < -0.15) continue;
+            _tmpVec.addScaledVector(_tmpVec2, 1.9);
+            _projVec.copy(_tmpVec).project(camera);
+            if (_projVec.z < -1 || _projVec.z > 1) continue;
+            const sx = (_projVec.x * 0.5 + 0.5) * w;
+            const sy = (-_projVec.y * 0.5 + 0.5) * h;
+            if (sx < 20 || sx > w - 20 || sy < 50 || sy > h - 90) continue;
+            nextAllyHud.push({
+              peerId: rig.peerId,
+              name: rig.playerName,
+              color: rig.color,
+              hp: rig.hp,
+              maxHp: rig.maxHp,
+              x: sx,
+              y: sy,
+            });
+          }
+          setAllyLabels(nextAllyHud);
+        } else {
+          setAllyLabels((prev) => (prev.length > 0 ? [] : prev));
+        }
       }
 
       renderer.render(scene, camera);
@@ -3384,6 +3686,11 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
       window.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
       window.removeEventListener('resize', handleResize);
+      for (const rig of allyRigs.values()) {
+        allyGroup.remove(rig.root);
+        rig.dispose();
+      }
+      allyRigs.clear();
       sceneRefs.current.enemyShipsGroup = undefined;
       sceneRefs.current.scene = undefined;
       sharedBoltGeo.dispose();
@@ -3602,6 +3909,37 @@ export const PlanetFlightScene: React.FC<PlanetFlightSceneProps> = ({
               {lbl.label}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Проекционные метки союзников (имя + HP-полоска) над их 3D-кораблями */}
+      {hudVisibility !== 'clean' && allyLabels.length > 0 && (
+        <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
+          {allyLabels.map((ally) => {
+            const hpPct = Math.max(0, Math.min(100, Math.round((ally.hp / Math.max(1, ally.maxHp)) * 100)));
+            return (
+              <div
+                key={ally.peerId}
+                data-testid="ally-ship-badge"
+                className="absolute -translate-x-1/2 -translate-y-full px-2 py-1 rounded-lg bg-[#0C1B27]/92 border shadow-lg min-w-[78px]"
+                style={{ left: ally.x, top: ally.y, borderColor: `${ally.color}BB` }}
+              >
+                <div className="flex items-center gap-1.5 text-[10px] font-display font-bold text-[#EAF4FA] whitespace-nowrap">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: ally.color }}
+                  />
+                  <span className="truncate max-w-[110px]">{ally.name}</span>
+                </div>
+                <div className="mt-1 h-1.5 w-full rounded-full bg-[#132635] overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{ width: `${hpPct}%`, backgroundColor: ally.color }}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 

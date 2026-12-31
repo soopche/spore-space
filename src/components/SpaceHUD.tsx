@@ -231,7 +231,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
               data-testid="hud-coop-btn"
               title={
                 coopSnapshot.session
-                  ? `Комната #${coopSnapshot.session.roomCode} · Пилотов: ${coopSnapshot.peers.length}/${coopSnapshot.maxPlayers}${coopSnapshot.pingMs !== null ? ` · Пинг ${coopSnapshot.pingMs} мс` : ''}`
+                  ? `Комната #${coopSnapshot.session.roomCode} · Игроков: ${coopSnapshot.roomPeers.length || coopSnapshot.peers.length}/${coopSnapshot.maxPlayers}${coopSnapshot.pingMs !== null ? ` · Пинг ${coopSnapshot.pingMs} мс` : ''}${coopSnapshot.roomPeers.length > 0 ? ` · ${coopSnapshot.roomPeers.map((p) => `${p.playerName}: ${p.locationTag}`).join(' | ')}` : ''}`
                   : 'Кооператив (Соло)'
               }
               onClick={(e) => {
@@ -262,7 +262,7 @@ export const SpaceHUD: React.FC<SpaceHUDProps> = ({
                   <span>#{coopSnapshot.session.roomCode}</span>
                   <span className="text-[#8DAAC0]">·</span>
                   <span>
-                    {coopSnapshot.peers.length}/{coopSnapshot.maxPlayers}
+                    {coopSnapshot.roomPeers.length || coopSnapshot.peers.length}/{coopSnapshot.maxPlayers}
                   </span>
                   {coopSnapshot.pingMs !== null && (
                     <>

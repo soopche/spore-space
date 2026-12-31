@@ -465,6 +465,8 @@ export interface SpaceSaveState {
   shipEnergy: number;
   cargo: CargoItem[];
   relics: string[];
+  /** Версия общего состояния галактики/цивилизации для кооп-синхронизации */
+  worldVersion: number;
   galaxy: StarSystemData[];
   currentSystemId: string;
   currentPlanetId: string;
@@ -1627,6 +1629,7 @@ export function applyStage2PayloadToSave(
       },
     ],
     relics: existingSave?.relics ?? [],
+    worldVersion: Math.max(0, Math.floor(Number(existingSave?.worldVersion ?? 0))),
     galaxy,
     currentSystemId: homeSystem.id,
     currentPlanetId: homePlanet.id,
@@ -1925,6 +1928,9 @@ export function applyAdventureResultToSave(
     relics: nextRelics,
     cargo: nextCargo,
     squad: nextSquad,
+    worldVersion:
+      Math.max(0, Math.floor(Number(save.worldVersion ?? 0))) +
+      (result.planetConquered || result.status === 'victory' ? 1 : 0),
     galaxy: nextGalaxy,
     currentSystemId: found?.system.id ?? save.currentSystemId,
     currentPlanetId: found?.planet.id ?? save.currentPlanetId,

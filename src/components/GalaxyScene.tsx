@@ -48,6 +48,7 @@ import {
 import { animateShipThrusters, buildSpaceshipMesh } from '../three/shipModel';
 import { createPlanetCanvasTexture } from '../three/planetTextures';
 import { spaceAudio } from '../core/audioEngine';
+import type { AllyShipStatePacket } from '../multiplayer/spaceWorldSync';
 
 interface GalaxySceneProps {
   galaxy: StarSystemData[];
@@ -59,6 +60,9 @@ interface GalaxySceneProps {
   maxFuel?: number;
   tech?: ShipTechLevels;
   factionRelations: FactionRelationsMap;
+  isCoopActive?: boolean;
+  remoteAllies?: AllyShipStatePacket[];
+  onEmitAllyState?: (packet: Omit<AllyShipStatePacket, 'peerId' | 'playerName'>) => void;
   onWarpToSystem: (systemId: string, energyCost: number) => void;
   onDescendToPlanet: (systemId: string, planetId: string) => void;
   onOpenDiplomacy: (factionId?: SpaceFactionId | null) => void;
@@ -77,6 +81,9 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
   maxFuel,
   tech,
   factionRelations,
+  isCoopActive = false,
+  remoteAllies = [],
+  onEmitAllyState,
   onWarpToSystem,
   onDescendToPlanet,
   onOpenDiplomacy,
@@ -89,11 +96,35 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>(currentPlanetId);
   const [showSystemList, setShowSystemList] = useState(false);
   const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+  const remoteAlliesRef = useRef<AllyShipStatePacket[]>(remoteAllies);
+  remoteAlliesRef.current = remoteAllies;
 
   useEffect(() => {
     const id = window.setInterval(() => setCooldownNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Сообщаем союзникам по /state, что мы сейчас на звёздной карте (view: 'galaxy')
+  useEffect(() => {
+    if (!isCoopActive || !onEmitAllyState) return;
+    const send = () => {
+      onEmitAllyState({
+        color: shipConfig.primaryColor || '#48BFE3',
+        view: 'galaxy',
+        systemId: currentSystemId,
+        planetId: currentPlanetId,
+        pos: [0, 0, 0],
+        rot: [0, 0, 0, 1],
+        hp: shipStats.shield,
+        maxHp: shipStats.shield,
+        activeTool: 'none',
+        targetPos: null,
+      });
+    };
+    send();
+    const id = window.setInterval(send, 450);
+    return () => window.clearInterval(id);
+  }, [isCoopActive, onEmitAllyState, shipConfig.primaryColor, currentSystemId, currentPlanetId, shipStats.shield]);
 
   const currentSystem = useMemo(
     () => galaxy.find((s) => s.id === currentSystemId) ?? galaxy[0],
@@ -126,6 +157,8 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
     warpCircle?: THREE.Mesh;
     systemPlanetNodes: { mesh: THREE.Object3D; data: PlanetData }[];
     systemShip?: THREE.Group;
+    galaxyAllyGroup?: THREE.Group;
+    systemAllyGroup?: THREE.Group;
     controls?: OrbitControls;
     camera?: THREE.PerspectiveCamera;
     maxAniso: number;
@@ -449,11 +482,19 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
       galaxyGroup.add(node);
     }
 
+    const galaxyAllyGroup = new THREE.Group();
+    galaxyGroup.add(galaxyAllyGroup);
+    sceneBundleRef.current.galaxyAllyGroup = galaxyAllyGroup;
+
     const systemGroup = new THREE.Group();
     systemGroup.visible = false;
     scene.add(systemGroup);
     sceneBundleRef.current.systemGroup = systemGroup;
     populateSystemGroup(systemGroup, currentSystemRef.current, sceneBundleRef.current.maxAniso);
+
+    const systemAllyGroup = new THREE.Group();
+    systemGroup.add(systemAllyGroup);
+    sceneBundleRef.current.systemAllyGroup = systemAllyGroup;
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
@@ -536,6 +577,84 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
         }
       }
 
+      // Обновляем 3D-маркеры союзников рядом с их системами и планетами
+      const allies = remoteAlliesRef.current;
+      if (!inSystem) {
+        const gAlly = sceneBundleRef.current.galaxyAllyGroup;
+        if (gAlly) {
+          while (gAlly.children.length > allies.length) {
+            const ch = gAlly.children[gAlly.children.length - 1];
+            gAlly.remove(ch);
+            disposeObject3D(ch);
+          }
+          while (gAlly.children.length < allies.length) {
+            const marker = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.62, 0),
+              new THREE.MeshBasicMaterial({ color: '#4ADE80' }),
+            );
+            gAlly.add(marker);
+          }
+          for (let i = 0; i < allies.length; i++) {
+            const ally = allies[i];
+            const mesh = gAlly.children[i] as THREE.Mesh;
+            const sys = galaxyRef.current.find((s) => s.id === ally.systemId);
+            if (!sys) {
+              mesh.visible = false;
+              continue;
+            }
+            mesh.visible = true;
+            const angle = elapsed * 1.9 + i * 2.1;
+            const r = sys.starSize * 1.65 + 0.9;
+            mesh.position.set(
+              sys.x + Math.cos(angle) * r,
+              sys.y + 1.55 + Math.sin(elapsed * 3.2 + i) * 0.25,
+              sys.z + Math.sin(angle) * r,
+            );
+            mesh.rotation.y = elapsed * 2.6;
+            (mesh.material as THREE.MeshBasicMaterial).color.set(ally.color || '#4ADE80');
+          }
+        }
+      } else {
+        const sAlly = sceneBundleRef.current.systemAllyGroup;
+        if (sAlly) {
+          const curSysId = currentSystemRef.current.id;
+          const localAllies = allies.filter((a) => a.systemId === curSysId);
+          while (sAlly.children.length > localAllies.length) {
+            const ch = sAlly.children[sAlly.children.length - 1];
+            sAlly.remove(ch);
+            disposeObject3D(ch);
+          }
+          while (sAlly.children.length < localAllies.length) {
+            const marker = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.45, 0),
+              new THREE.MeshBasicMaterial({ color: '#4ADE80' }),
+            );
+            sAlly.add(marker);
+          }
+          for (let i = 0; i < localAllies.length; i++) {
+            const ally = localAllies[i];
+            const mesh = sAlly.children[i] as THREE.Mesh;
+            const node = sceneBundleRef.current.systemPlanetNodes.find(
+              (n) => n.data.id === ally.planetId,
+            );
+            if (!node) {
+              mesh.visible = false;
+              continue;
+            }
+            mesh.visible = true;
+            const angle = elapsed * 2.4 + i * 2.1;
+            const r = node.data.radius + 0.95;
+            mesh.position.set(
+              node.mesh.position.x + Math.cos(angle) * r,
+              node.data.radius + 0.7 + Math.sin(elapsed * 3.5 + i) * 0.18,
+              node.mesh.position.z + Math.sin(angle) * r,
+            );
+            mesh.rotation.y = elapsed * 2.8;
+            (mesh.material as THREE.MeshBasicMaterial).color.set(ally.color || '#4ADE80');
+          }
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
     });
@@ -556,6 +675,9 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
     const bundle = sceneBundleRef.current;
     if (bundle.systemGroup) {
       populateSystemGroup(bundle.systemGroup, currentSystem, bundle.maxAniso);
+      const nextSysAlly = new THREE.Group();
+      bundle.systemGroup.add(nextSysAlly);
+      bundle.systemAllyGroup = nextSysAlly;
     }
     setSelectedPlanetId(currentSystem.planets[0]?.id ?? '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -698,6 +820,17 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                       <span className="truncate">
                         {sys.name} {isCur ? '(Вы здесь)' : ''}
                       </span>
+                      {remoteAllies
+                        .filter((a) => a.systemId === sys.id)
+                        .map((a) => (
+                          <span
+                            key={a.peerId}
+                            title={`Союзник ${a.playerName}`}
+                            className="px-1.5 py-0.5 rounded bg-[#102920] border border-[#4ADE80]/60 text-[9px] font-bold text-[#89F0B0] shrink-0"
+                          >
+                            {a.playerName}
+                          </span>
+                        ))}
                     </div>
                     <div className="text-[10px] truncate mt-0.5" style={{ color: sysColor }}>
                       {rDef ? rDef.name : OWNER_META[sys.owner].label}
@@ -848,6 +981,18 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                           title={resMeta.name}
                         />
                         <span className="text-[#DCEAF5] truncate">{pl.name}</span>
+                        {remoteAllies
+                          .filter((a) => a.planetId === pl.id)
+                          .map((a) => (
+                            <span
+                              key={a.peerId}
+                              data-testid="galaxy-ally-marker"
+                              className="px-1.5 py-0.5 rounded bg-[#102920] border border-[#4ADE80]/60 text-[9px] font-bold text-[#89F0B0] shrink-0"
+                              title={`Союзник ${a.playerName} сейчас здесь`}
+                            >
+                              {a.playerName}
+                            </span>
+                          ))}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 text-[10px]">
                         {cdSec > 0 && (
@@ -968,6 +1113,7 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
               <div className="flex flex-wrap gap-1.5">
                 {currentSystem.planets.map((pl, i) => {
                   const tabCdSec = getPlanetQuestCooldownRemainingSec(pl, cooldownNowMs);
+                  const hasAlly = remoteAllies.some((a) => a.planetId === pl.id);
                   return (
                     <button
                       key={pl.id}
@@ -983,11 +1129,40 @@ export const GalaxyScene: React.FC<GalaxySceneProps> = ({
                       }`}
                     >
                       <span>Пл. {i + 1}</span>
+                      {hasAlly && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-[#4ADE80] shrink-0"
+                          title="На планете есть союзник"
+                        />
+                      )}
                       {tabCdSec > 0 && <span className="text-[10px]">⏳</span>}
                     </button>
                   );
                 })}
               </div>
+
+              {remoteAllies.some((a) => a.planetId === selectedPlanet.id) && (
+                <div
+                  data-testid="system-planet-allies"
+                  className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#102920] border border-[#4ADE80]/50 px-2.5 py-1.5 text-[11px] text-[#89F0B0] font-semibold"
+                >
+                  <span>Союзники здесь:</span>
+                  {remoteAllies
+                    .filter((a) => a.planetId === selectedPlanet.id)
+                    .map((a) => (
+                      <span
+                        key={a.peerId}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0A1C16] border border-[#4ADE80]/40 text-[10px] font-bold"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: a.color || '#4ADE80' }}
+                        />
+                        {a.playerName}
+                      </span>
+                    ))}
+                </div>
+              )}
 
               <div className="text-xs space-y-1.5 text-[#A5C0D4]">
                 <div className="flex justify-between">

@@ -1833,6 +1833,7 @@ test('Co-op Stage 2 alignment: 10-99 room codes, artur-spore-space-coop-v1 topic
     state: 'artur-spore-space-coop-v1/room/42/state',
     events: 'artur-spore-space-coop-v1/room/42/events',
     snapshot: 'artur-spore-space-coop-v1/room/42/snapshot',
+    ecoPresence: 'artur-spore-eco-v1/room/42/presence',
   });
 
   // 3. Динамический выбор хоста (electSpaceHost): preferHost -> min joinedAt -> peerId

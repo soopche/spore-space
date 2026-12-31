@@ -1,20 +1,32 @@
 /**
- * Базовый сетевой слой кооператива для Этапа 3 (Космическая Эра),
- * приведённый к единому стандарту Сайта 2 (mqttRoom.ts):
+ * Сетевой слой кооператива для Этапа 3 (Космическая Эра),
+ * единый стандарт с Сайтом 2 (mqttRoom.ts) и Сайтом 4:
  * - Код комнаты: строго 2 цифры (10–99), максимум 4 игрока (2–4).
- * - Префикс топиков: artur-spore-space-coop-v1/room/{code}/{presence,state,events,snapshot}
+ * - Топики Сайта 3: artur-spore-space-coop-v1/room/{code}/{presence,state,events,snapshot}
+ * - Сквозной маячок экосистемы (Сайты 2, 3, 4): artur-spore-eco-v1/room/{code}/presence
  * - Брокеры WSS: primary EMQX + автоматический фоллбэк на HiveMQ по ошибке или таймауту 5 сек.
- * - Динамический выбор хоста (electSpaceHost): preferHost -> минимальный joinedAt -> peerId.
+ * - Динамический выбор хоста (electSpaceHost): preferHost -> минимальный joinedAt -> peerId (только среди игроков в Сайте 3).
+ * - Сверка worldVersion через presence для автоматического подтягивания актуальной общей цивилизации.
  */
 
 import mqtt, { type MqttClient } from 'mqtt';
 import type { CoopRole, CoopSessionInfo, SpaceGameMode } from '../core/spaceContract';
+import {
+  formatEcoLocationTag,
+  packAllyShipState,
+  type AllyShipStatePacket,
+  type EcoPresencePacket,
+  type EcoSiteId,
+} from './spaceWorldSync';
 
 export const COOP_SESSION_STORAGE_KEY = 'evo_space_coop_session_v1';
 export const COOP_TOPIC_PREFIX = 'artur-spore-space-coop-v1/room';
+export const ECO_TOPIC_PREFIX = 'artur-spore-eco-v1/room';
 export const COOP_MAX_PLAYERS = 4;
 export const COOP_HEARTBEAT_MS = 3000;
 export const COOP_PEER_TIMEOUT_MS = 8000;
+export const COOP_ECO_PEER_TIMEOUT_MS = 12000;
+export const COOP_STATE_SEND_INTERVAL_MS = 90;
 export const COOP_BROKER_FALLBACK_TIMEOUT_MS = 5000;
 
 export const COOP_MQTT_BROKERS = [
@@ -29,6 +41,7 @@ export interface CoopTopics {
   state: string;
   events: string;
   snapshot: string;
+  ecoPresence: string;
 }
 
 export interface CoopPeerPresence {
@@ -41,8 +54,25 @@ export interface CoopPeerPresence {
   mode: SpaceGameMode;
   systemId?: string;
   planetId?: string;
+  color?: string;
+  worldVersion?: number;
   lastSeen: number;
   isSelf?: boolean;
+}
+
+export interface CoopEcoPeer {
+  peerId: string;
+  playerName: string;
+  site: EcoSiteId;
+  location: string;
+  locationTag: string;
+  role: CoopRole;
+  inSpace: boolean;
+  isSelf: boolean;
+  color: string;
+  systemId?: string;
+  planetId?: string;
+  lastSeen: number;
 }
 
 export interface CoopPresenceMessage {
@@ -55,6 +85,8 @@ export interface CoopPresenceMessage {
   mode: SpaceGameMode;
   systemId?: string;
   planetId?: string;
+  color?: string;
+  worldVersion?: number;
   ts: number;
 }
 
@@ -75,7 +107,10 @@ export interface CoopClientSnapshot {
   isHost: boolean;
   pingMs: number | null;
   maxPlayers: number;
+  /** Пиры, находящиеся прямо сейчас в Сайте 3 (участвуют в electSpaceHost) */
   peers: CoopPeerPresence[];
+  /** Полный список игроков комнаты по всей экосистеме (Сайты 2, 3 и 4) */
+  roomPeers: CoopEcoPeer[];
   brokerUrl: string | null;
   error: string | null;
 }
@@ -85,6 +120,8 @@ export interface CoopLocationInfo {
   mode: SpaceGameMode;
   systemId?: string;
   planetId?: string;
+  /** Короткое название локации для сквозного маячка ('Галактика' | planetName) */
+  ecoLocation?: string;
 }
 
 export interface SpaceCoopCallbacks {
@@ -92,6 +129,8 @@ export interface SpaceCoopCallbacks {
   onState?: (msg: CoopEnvelope<Record<string, unknown>>) => void;
   onEvent?: (msg: CoopEnvelope<Record<string, unknown>>) => void;
   onSnapshot?: (msg: CoopEnvelope<Record<string, unknown>>) => void;
+  onPeerWorldVersion?: (peerId: string, peerWorldVersion: number) => void;
+  onPeerLeft?: (peerId: string) => void;
 }
 
 // ============================================================================
@@ -122,6 +161,11 @@ export function normalizeCoopRole(raw: string | null | undefined): CoopRole {
   return String(raw ?? '').toLowerCase() === 'host' ? 'host' : 'client';
 }
 
+export function buildEcoPresenceTopic(roomCode: string): string {
+  const code = normalizeRoomCode(roomCode);
+  return `${ECO_TOPIC_PREFIX}/${code}/presence`;
+}
+
 export function buildCoopTopics(roomCode: string): CoopTopics {
   const code = normalizeRoomCode(roomCode);
   return {
@@ -129,6 +173,7 @@ export function buildCoopTopics(roomCode: string): CoopTopics {
     state: `${COOP_TOPIC_PREFIX}/${code}/state`,
     events: `${COOP_TOPIC_PREFIX}/${code}/events`,
     snapshot: `${COOP_TOPIC_PREFIX}/${code}/snapshot`,
+    ecoPresence: buildEcoPresenceTopic(code),
   };
 }
 
@@ -160,13 +205,13 @@ export function electSpaceHost(
   return winner.peerId;
 }
 
-export function pruneStalePeers(
-  peers: Record<string, CoopPeerPresence>,
+export function pruneStalePeers<T extends { lastSeen: number; isSelf?: boolean }>(
+  peers: Record<string, T>,
   nowMs: number,
   timeoutMs = COOP_PEER_TIMEOUT_MS,
-): Record<string, CoopPeerPresence> {
+): Record<string, T> {
   let changed = false;
-  const next: Record<string, CoopPeerPresence> = {};
+  const next: Record<string, T> = {};
   for (const [id, peer] of Object.entries(peers)) {
     if (peer.isSelf || nowMs - peer.lastSeen < timeoutMs) {
       next[id] = peer;
@@ -225,14 +270,32 @@ function createPeerId(): string {
   return `p_${Date.now().toString(36)}_${rand}`;
 }
 
+interface RawEcoPeerEntry {
+  peerId: string;
+  playerName: string;
+  site: EcoSiteId;
+  location: string;
+  lastSeen: number;
+  isSelf?: boolean;
+}
+
+function resolveEcoLocationFromInfo(info: CoopLocationInfo): string {
+  if (info.ecoLocation && info.ecoLocation.trim()) return info.ecoLocation.trim();
+  if (info.mode === 'galaxy') return 'Галактика';
+  const cleaned = info.location.replace(/^Орбита:\s*/i, '').replace(/^Ангар корабля$/i, 'Ангар');
+  return cleaned || 'Галактика';
+}
+
 // ============================================================================
-// MQTT Кооп-клиент (единый стандарт с Сайтом 2)
+// MQTT Кооп-клиент (единый стандарт с Сайтом 2 + сквозной маячок экосистемы)
 // ============================================================================
 
 export class SpaceCoopClient {
   private readonly peerId: string;
   private joinedAt: number;
   private preferHost = false;
+  private shipColor = '#48BFE3';
+  private worldVersion = 0;
   private client: MqttClient | null = null;
   private session: CoopSessionInfo | null = null;
   private topics: CoopTopics | null = null;
@@ -242,9 +305,11 @@ export class SpaceCoopClient {
   private pingMs: number | null = null;
   private error: string | null = null;
   private peersMap: Record<string, CoopPeerPresence> = {};
+  private ecoPeersMap: Record<string, RawEcoPeerEntry> = {};
   private locationInfo: CoopLocationInfo = {
     location: 'Орбита',
     mode: 'planet_flight',
+    ecoLocation: 'Галактика',
   };
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
@@ -257,8 +322,31 @@ export class SpaceCoopClient {
     this.callbacks = callbacks;
   }
 
+  public getPeerId(): string {
+    return this.peerId;
+  }
+
   public setCallbacks(callbacks: SpaceCoopCallbacks): void {
     this.callbacks = callbacks;
+  }
+
+  public setShipColor(color: string): void {
+    const clean = color && color.startsWith('#') ? color : '#48BFE3';
+    if (this.shipColor === clean) return;
+    this.shipColor = clean;
+    if (this.session) {
+      this.upsertSelfPeer();
+      this.emitChange();
+    }
+  }
+
+  public setWorldVersion(version: number): void {
+    const normalized = Math.max(0, Math.floor(Number(version) || 0));
+    if (this.worldVersion === normalized) return;
+    this.worldVersion = normalized;
+    if (this.session) {
+      this.upsertSelfPeer();
+    }
   }
 
   public getSnapshot(): CoopClientSnapshot {
@@ -278,6 +366,57 @@ export class SpaceCoopClient {
         return a.peerId.localeCompare(b.peerId);
       });
 
+    // Формируем объединённый список игроков комнаты (Сайты 2, 3 и 4) без дублей
+    const roomPeersById = new Map<string, CoopEcoPeer>();
+    for (const p of peersWithRoles) {
+      const ecoLoc =
+        p.mode === 'galaxy'
+          ? 'Галактика'
+          : p.location.replace(/^Орбита:\s*/i, '').trim() || 'Галактика';
+      roomPeersById.set(p.peerId, {
+        peerId: p.peerId,
+        playerName: p.playerName,
+        site: 'space',
+        location: ecoLoc,
+        locationTag: formatEcoLocationTag('space', ecoLoc),
+        role: p.role,
+        inSpace: true,
+        isSelf: Boolean(p.isSelf),
+        color: p.color || (p.isSelf ? this.shipColor : '#48BFE3'),
+        systemId: p.systemId,
+        planetId: p.planetId,
+        lastSeen: p.lastSeen,
+      });
+    }
+
+    for (const eco of Object.values(this.ecoPeersMap)) {
+      if (eco.peerId === this.peerId) continue;
+      if (roomPeersById.has(eco.peerId)) continue;
+      // Если пир на другом сайте (Сайт 2 / Сайт 4) или только что отправил эко-маячок
+      const normalizedSite = String(eco.site || 'space').toLowerCase();
+      const inSpace = normalizedSite === 'space';
+      roomPeersById.set(eco.peerId, {
+        peerId: eco.peerId,
+        playerName: eco.playerName,
+        site: eco.site,
+        location: eco.location,
+        locationTag: formatEcoLocationTag(eco.site, eco.location),
+        role: 'client',
+        inSpace,
+        isSelf: false,
+        color: inSpace ? '#48BFE3' : normalizedSite === 'home' || normalizedSite === 'stage2' ? '#54B878' : '#F5C242',
+        lastSeen: eco.lastSeen,
+      });
+    }
+
+    const roomPeers = Array.from(roomPeersById.values()).sort((a, b) => {
+      if (a.peerId === hostPeerId) return -1;
+      if (b.peerId === hostPeerId) return 1;
+      if (a.inSpace !== b.inSpace) return a.inSpace ? -1 : 1;
+      if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+      return a.playerName.localeCompare(b.playerName, 'ru');
+    });
+
     const effectiveSession: CoopSessionInfo | null = this.session
       ? {
           roomCode: this.session.roomCode,
@@ -295,6 +434,7 @@ export class SpaceCoopClient {
       pingMs: this.status === 'connected' ? this.pingMs : null,
       maxPlayers: COOP_MAX_PLAYERS,
       peers: peersWithRoles,
+      roomPeers,
       brokerUrl: this.brokerUrl,
       error: this.error,
     };
@@ -345,17 +485,21 @@ export class SpaceCoopClient {
 
   public updateLocation(info: CoopLocationInfo): void {
     const prev = this.locationInfo;
+    const nextEco = resolveEcoLocationFromInfo(info);
+    const prevEco = resolveEcoLocationFromInfo(prev);
     const changed =
       prev.location !== info.location ||
       prev.mode !== info.mode ||
       prev.systemId !== info.systemId ||
-      prev.planetId !== info.planetId;
-    this.locationInfo = { ...info };
+      prev.planetId !== info.planetId ||
+      prevEco !== nextEco;
+    this.locationInfo = { ...info, ecoLocation: nextEco };
 
     if (this.session) {
       this.upsertSelfPeer();
       if (changed) {
         this.publishPresence('heartbeat');
+        this.publishEcoPresence('heartbeat');
         this.emitChange();
       }
     }
@@ -375,6 +519,16 @@ export class SpaceCoopClient {
     return this.publishEnvelope('state', payload);
   }
 
+  public sendAllyState(packet: Omit<AllyShipStatePacket, 'peerId' | 'playerName'>): boolean {
+    if (!this.session) return false;
+    const packed = packAllyShipState({
+      ...packet,
+      peerId: this.peerId,
+      playerName: this.session.playerName,
+    });
+    return this.publishEnvelope('state', packed as unknown as Record<string, unknown>);
+  }
+
   public sendEvent(type: string, payload: Record<string, unknown> = {}): boolean {
     return this.publishEnvelope('events', payload, type);
   }
@@ -390,12 +544,14 @@ export class SpaceCoopClient {
   public leaveRoom(): void {
     if (this.session && this.topics && this.client?.connected) {
       this.publishPresence('leave');
+      this.publishEcoPresence('leave');
     }
     clearCoopSession();
     this.teardownSocket();
     this.session = null;
     this.topics = null;
     this.peersMap = {};
+    this.ecoPeersMap = {};
     this.status = 'disconnected';
     this.brokerUrl = null;
     this.pingMs = null;
@@ -415,11 +571,15 @@ export class SpaceCoopClient {
   private connectWithSession(session: CoopSessionInfo, initialLocation?: CoopLocationInfo): void {
     this.teardownSocket();
     if (initialLocation) {
-      this.locationInfo = { ...initialLocation };
+      this.locationInfo = {
+        ...initialLocation,
+        ecoLocation: resolveEcoLocationFromInfo(initialLocation),
+      };
     }
     this.session = session;
     this.topics = buildCoopTopics(session.roomCode);
     this.peersMap = {};
+    this.ecoPeersMap = {};
     this.error = null;
     this.pingMs = null;
     this.status = 'connecting';
@@ -475,7 +635,6 @@ export class SpaceCoopClient {
     const activeTopics = this.topics;
     let hasConnectedOnce = false;
 
-    // Автоматический фоллбэк на HiveMQ по таймауту 5 сек, если primary EMQX не ответил
     this.fallbackTimer = setTimeout(() => {
       if (this.client !== client || hasConnectedOnce || client.connected) return;
       if (COOP_MQTT_BROKERS.length > 1) {
@@ -496,11 +655,13 @@ export class SpaceCoopClient {
           activeTopics.state,
           activeTopics.events,
           activeTopics.snapshot,
+          activeTopics.ecoPresence,
         ],
         { qos: 0 },
         () => {
           if (this.client !== client) return;
           this.publishPresence('heartbeat');
+          this.publishEcoPresence('heartbeat');
           this.emitChange();
         },
       );
@@ -552,6 +713,37 @@ export class SpaceCoopClient {
     }
     if (!parsed || typeof parsed !== 'object') return;
 
+    // 1. Сквозной маячок экосистемы (Сайты 2, 3, 4)
+    if (topic === this.topics.ecoPresence) {
+      const eco = parsed as Partial<EcoPresencePacket>;
+      if (!eco.peerId || eco.peerId === this.peerId) return;
+
+      if (eco.type === 'leave') {
+        if (this.ecoPeersMap[eco.peerId]) {
+          const next = { ...this.ecoPeersMap };
+          delete next[eco.peerId];
+          this.ecoPeersMap = next;
+          this.emitChange();
+        }
+        return;
+      }
+
+      this.ecoPeersMap = {
+        ...this.ecoPeersMap,
+        [eco.peerId]: {
+          peerId: eco.peerId,
+          playerName: sanitizePilotName(eco.playerName),
+          site: typeof eco.site === 'string' && eco.site ? eco.site : 'space',
+          location: typeof eco.location === 'string' ? eco.location : '',
+          lastSeen: Date.now(),
+          isSelf: false,
+        },
+      };
+      this.emitChange();
+      return;
+    }
+
+    // 2. Присутствие игроков в Сайте 3 (участвуют в electSpaceHost и сверке worldVersion)
     if (topic === this.topics.presence) {
       const msg = parsed as Partial<CoopPresenceMessage>;
       if (!msg.peerId) return;
@@ -574,12 +766,13 @@ export class SpaceCoopClient {
           delete next[msg.peerId];
           this.peersMap = next;
           this.syncSessionRoleAfterElection();
+          this.callbacks.onPeerLeft?.(msg.peerId);
           this.emitChange();
         }
         return;
       }
 
-      // Лимит комнаты: максимум 4 игрока (игнорируем 5-го нового пира)
+      // Лимит комнаты: максимум 4 игрока
       if (!this.peersMap[msg.peerId] && Object.keys(this.peersMap).length >= COOP_MAX_PLAYERS) {
         return;
       }
@@ -588,6 +781,10 @@ export class SpaceCoopClient {
         typeof msg.joinedAt === 'number' && Number.isFinite(msg.joinedAt)
           ? msg.joinedAt
           : Date.now();
+      const peerWorldVersion =
+        typeof msg.worldVersion === 'number' && Number.isFinite(msg.worldVersion)
+          ? Math.max(0, Math.floor(msg.worldVersion))
+          : 0;
 
       this.peersMap = {
         ...this.peersMap,
@@ -604,15 +801,19 @@ export class SpaceCoopClient {
               : 'planet_flight',
           systemId: msg.systemId,
           planetId: msg.planetId,
+          color: typeof msg.color === 'string' && msg.color.startsWith('#') ? msg.color : '#48BFE3',
+          worldVersion: peerWorldVersion,
           lastSeen: Date.now(),
           isSelf: false,
         },
       };
       this.syncSessionRoleAfterElection();
+      this.callbacks.onPeerWorldVersion?.(msg.peerId, peerWorldVersion);
       this.emitChange();
       return;
     }
 
+    // 3. Потоковые сообщения Сайта 3 (/state, /events, /snapshot)
     const env = parsed as Partial<CoopEnvelope<Record<string, unknown>>>;
     if (!env.peerId || env.peerId === this.peerId) return;
     const safeEnvelope: CoopEnvelope<Record<string, unknown>> = {
@@ -660,6 +861,8 @@ export class SpaceCoopClient {
         mode: this.locationInfo.mode,
         systemId: this.locationInfo.systemId,
         planetId: this.locationInfo.planetId,
+        color: this.shipColor,
+        worldVersion: this.worldVersion,
         lastSeen: Date.now(),
         isSelf: true,
       },
@@ -679,10 +882,29 @@ export class SpaceCoopClient {
       mode: this.locationInfo.mode,
       systemId: this.locationInfo.systemId,
       planetId: this.locationInfo.planetId,
+      color: this.shipColor,
+      worldVersion: this.worldVersion,
       ts: Date.now(),
     };
     try {
       this.client.publish(this.topics.presence, JSON.stringify(msg), { qos: 0 });
+    } catch {
+      // Игнорируем ошибку публикации при обрыве
+    }
+  }
+
+  private publishEcoPresence(type: 'heartbeat' | 'leave'): void {
+    if (!this.client?.connected || !this.session || !this.topics) return;
+    const msg: EcoPresencePacket = {
+      peerId: this.peerId,
+      playerName: this.session.playerName,
+      site: 'space',
+      location: resolveEcoLocationFromInfo(this.locationInfo),
+      ts: Date.now(),
+      ...(type === 'leave' ? { type: 'leave' as const } : {}),
+    };
+    try {
+      this.client.publish(this.topics.ecoPresence, JSON.stringify(msg), { qos: 0 });
     } catch {
       // Игнорируем ошибку публикации при обрыве
     }
@@ -718,14 +940,31 @@ export class SpaceCoopClient {
       if (!this.session) return;
       this.upsertSelfPeer();
       this.publishPresence('heartbeat');
+      this.publishEcoPresence('heartbeat');
     }, COOP_HEARTBEAT_MS);
 
     this.pruneTimer = setInterval(() => {
       if (!this.session) return;
-      const pruned = pruneStalePeers(this.peersMap, Date.now(), COOP_PEER_TIMEOUT_MS);
-      if (pruned !== this.peersMap) {
-        this.peersMap = pruned;
+      const now = Date.now();
+      const prevIds = Object.keys(this.peersMap);
+      const prunedSpace = pruneStalePeers(this.peersMap, now, COOP_PEER_TIMEOUT_MS);
+      const prunedEco = pruneStalePeers(this.ecoPeersMap, now, COOP_ECO_PEER_TIMEOUT_MS);
+      let changed = false;
+      if (prunedSpace !== this.peersMap) {
+        this.peersMap = prunedSpace;
         this.syncSessionRoleAfterElection();
+        for (const id of prevIds) {
+          if (!prunedSpace[id]) {
+            this.callbacks.onPeerLeft?.(id);
+          }
+        }
+        changed = true;
+      }
+      if (prunedEco !== this.ecoPeersMap) {
+        this.ecoPeersMap = prunedEco;
+        changed = true;
+      }
+      if (changed) {
         this.emitChange();
       }
     }, 2000);

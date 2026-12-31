@@ -85,6 +85,17 @@ import {
   isValidRoomCode,
   normalizeRoomCode,
 } from './multiplayer/spaceCoop';
+import {
+  AllyShipStatePacket,
+  SharedWorldEvent,
+  SharedWorldSnapshot,
+  applySharedWorldEvent,
+  applySharedWorldSnapshot,
+  extractSharedWorldSnapshot,
+  formatEcoLocationTag,
+  parseAllyShipState,
+  shouldBroadcastSnapshotToPeer,
+} from './multiplayer/spaceWorldSync';
 
 type ScreenState = 'title' | 'playing';
 type ToastState = { message: string; tone: 'info' | 'error' } | null;
@@ -162,9 +173,26 @@ export default function App() {
           },
         ]
       : [],
+    roomPeers: INITIAL_BOOT.initialCoopSession
+      ? [
+          {
+            peerId: 'self_init',
+            playerName: INITIAL_BOOT.initialCoopSession.playerName,
+            site: 'space',
+            location: 'Галактика',
+            locationTag: formatEcoLocationTag('space', 'Галактика'),
+            role: INITIAL_BOOT.initialCoopSession.role,
+            inSpace: true,
+            isSelf: true,
+            color: INITIAL_BOOT.save.shipConfig.primaryColor || '#48BFE3',
+            lastSeen: Date.now(),
+          },
+        ]
+      : [],
     brokerUrl: null,
     error: null,
   }));
+  const [remoteAlliesSummary, setRemoteAlliesSummary] = useState<AllyShipStatePacket[]>([]);
   const [diplomacyFactionId, setDiplomacyFactionId] = useState<SpaceFactionId | null | undefined>(
     undefined,
   );
@@ -183,6 +211,14 @@ export default function App() {
   const escHoldTimerRef = useRef<number>(0);
   const escHoldTriggeredRef = useRef<boolean>(false);
   const coopClientRef = useRef<SpaceCoopClient | null>(null);
+  const saveRef = useRef<SpaceSaveState | null>(save);
+  saveRef.current = save;
+  const coopSnapshotRef = useRef<CoopClientSnapshot>(coopSnapshot);
+  coopSnapshotRef.current = coopSnapshot;
+  const remoteAlliesRef = useRef<Map<string, AllyShipStatePacket>>(new Map());
+  const incomingCombatEventsRef = useRef<SharedWorldEvent[]>([]);
+  const lastAlliesSummarySyncRef = useRef<number>(0);
+  const lastSnapshotBroadcastAtRef = useRef<number>(0);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -358,36 +394,164 @@ export default function App() {
   const coopLocationInfo = useMemo<CoopLocationInfo>(() => {
     if (mode === 'galaxy') {
       return {
-        location: 'Карта Галактики',
+        location: 'Галактика',
+        ecoLocation: 'Галактика',
         mode,
         systemId: save?.currentSystemId,
       };
     }
     if (mode === 'ship_builder') {
       return {
-        location: 'Редактор корабля',
+        location: currentPlanet ? currentPlanet.name : 'Ангар',
+        ecoLocation: currentPlanet ? currentPlanet.name : 'Ангар',
         mode,
         systemId: save?.currentSystemId,
+        planetId: currentPlanet?.id,
       };
     }
     return {
-      location: currentPlanet ? `Орбита · ${currentPlanet.name}` : 'Орбита',
+      location: currentPlanet ? currentPlanet.name : 'Орбита',
+      ecoLocation: currentPlanet ? currentPlanet.name : 'Галактика',
       mode,
       systemId: save?.currentSystemId,
       planetId: currentPlanet?.id,
     };
   }, [mode, currentPlanet, save?.currentSystemId]);
 
+  const syncRemoteAlliesSummary = useCallback((force = false) => {
+    const now = Date.now();
+    if (!force && now - lastAlliesSummarySyncRef.current < 400) return;
+    lastAlliesSummarySyncRef.current = now;
+    const active: AllyShipStatePacket[] = [];
+    for (const [pid, pkt] of remoteAlliesRef.current.entries()) {
+      if (now - (pkt.ts ?? now) > 9500) {
+        remoteAlliesRef.current.delete(pid);
+      } else {
+        active.push(pkt);
+      }
+    }
+    setRemoteAlliesSummary(active);
+  }, []);
+
+  const broadcastWorldEvent = useCallback((event: SharedWorldEvent) => {
+    const client = coopClientRef.current;
+    const snap = coopSnapshotRef.current;
+    if (!client || !snap.session) return;
+    const isHostNow = snap.isHost;
+    const curVer = saveRef.current?.worldVersion ?? 0;
+    const payload: SharedWorldEvent = isHostNow
+      ? { ...event, authoritative: true, worldVersion: curVer }
+      : { ...event, authoritative: false };
+    client.sendEvent(event.kind, payload as unknown as Record<string, unknown>);
+  }, []);
+
+  const handleEmitAllyState = useCallback(
+    (packet: Omit<AllyShipStatePacket, 'peerId' | 'playerName'>) => {
+      coopClientRef.current?.sendAllyState(packet);
+    },
+    [],
+  );
+
   // Жизненный цикл MQTT кооп-клиента (автоподключение при наличии комнаты в URL или sessionStorage)
   useEffect(() => {
     const client = new SpaceCoopClient({
       onChange: (snap) => setCoopSnapshot(snap),
+      onState: (msg) => {
+        const parsed = parseAllyShipState(msg.payload, msg.peerId, msg.playerName);
+        if (!parsed) return;
+        const prev = remoteAlliesRef.current.get(parsed.peerId);
+        const locationChanged =
+          !prev ||
+          prev.view !== parsed.view ||
+          prev.systemId !== parsed.systemId ||
+          prev.planetId !== parsed.planetId;
+        remoteAlliesRef.current.set(parsed.peerId, { ...parsed, ts: Date.now() });
+        syncRemoteAlliesSummary(locationChanged);
+      },
+      onPeerLeft: (peerId) => {
+        if (remoteAlliesRef.current.delete(peerId)) {
+          syncRemoteAlliesSummary(true);
+        }
+      },
+      onPeerWorldVersion: (_peerId, peerWorldVersion) => {
+        const localSave = saveRef.current;
+        if (!localSave) return;
+        const localVer = Math.max(0, Math.floor(Number(localSave.worldVersion ?? 0)));
+        if (shouldBroadcastSnapshotToPeer(localVer, peerWorldVersion)) {
+          const now = Date.now();
+          if (now - lastSnapshotBroadcastAtRef.current >= 1400) {
+            lastSnapshotBroadcastAtRef.current = now;
+            const snapshot = extractSharedWorldSnapshot(localSave);
+            client.sendSnapshot(snapshot as unknown as Record<string, unknown>);
+          }
+        }
+      },
+      onSnapshot: (msg) => {
+        const incoming = msg.payload as unknown as Partial<SharedWorldSnapshot>;
+        setSave((prev) => {
+          if (!prev) return prev;
+          const res = applySharedWorldSnapshot(prev, incoming);
+          if (!res.applied) return prev;
+          saveSpaceSave({ ...res.nextSave, lastMode: modeRef.current });
+          return res.nextSave;
+        });
+      },
+      onEvent: (msg) => {
+        const ev = msg.payload as unknown as SharedWorldEvent;
+        if (!ev || typeof ev.kind !== 'string') return;
+
+        // Кооперативные боевые события (урон/оглушение кораблей, турелей, волны) передаём в 3D-сцену
+        if (
+          ev.kind === 'enemy_ship_damage' ||
+          ev.kind === 'wave_sync' ||
+          (ev.kind === 'turret_damage' && (ev.stunDurationSec || ev.provoked))
+        ) {
+          incomingCombatEventsRef.current.push(ev);
+          if (incomingCombatEventsRef.current.length > 48) {
+            incomingCombatEventsRef.current.splice(0, incomingCombatEventsRef.current.length - 48);
+          }
+        }
+
+        if (ev.kind === 'enemy_ship_damage' || ev.kind === 'wave_sync') {
+          return;
+        }
+
+        const isHostNow = client.getSnapshot().isHost;
+        setSave((prev) => {
+          if (!prev) return prev;
+          const forcedVer = ev.authoritative ? ev.worldVersion : undefined;
+          const { nextSave, changed } = applySharedWorldEvent(prev, ev, forcedVer);
+          if (!changed) return prev;
+          if (isHostNow && !ev.authoritative) {
+            const authEvent: SharedWorldEvent = {
+              ...ev,
+              authoritative: true,
+              worldVersion: nextSave.worldVersion,
+            };
+            client.sendEvent(ev.kind, authEvent as unknown as Record<string, unknown>);
+          }
+          return nextSave;
+        });
+      },
     });
     coopClientRef.current = client;
+    client.setWorldVersion(INITIAL_BOOT.save.worldVersion ?? 0);
+    client.setShipColor(INITIAL_BOOT.save.shipConfig.primaryColor || '#48BFE3');
 
     if (INITIAL_BOOT.initialCoopSession) {
+      const initPlanet = findPlanetInGalaxy(
+        INITIAL_BOOT.save.galaxy,
+        INITIAL_BOOT.save.currentPlanetId,
+      )?.planet;
       client.reconnectSession(INITIAL_BOOT.initialCoopSession, {
-        location: currentPlanet ? `Орбита · ${currentPlanet.name}` : 'Орбита',
+        location:
+          INITIAL_BOOT.initialMode === 'galaxy'
+            ? 'Галактика'
+            : initPlanet?.name || 'Орбита',
+        ecoLocation:
+          INITIAL_BOOT.initialMode === 'galaxy'
+            ? 'Галактика'
+            : initPlanet?.name || 'Галактика',
         mode: INITIAL_BOOT.initialMode,
         systemId: INITIAL_BOOT.save.currentSystemId,
         planetId: INITIAL_BOOT.save.currentPlanetId,
@@ -406,10 +570,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Обновление текущей локации пилота в presence-топике
+  // Обновление текущей локации, цвета корабля и worldVersion пилота в presence-топике
   useEffect(() => {
     coopClientRef.current?.updateLocation(coopLocationInfo);
   }, [coopLocationInfo]);
+
+  useEffect(() => {
+    if (!save) return;
+    coopClientRef.current?.setWorldVersion(save.worldVersion ?? 0);
+    coopClientRef.current?.setShipColor(save.shipConfig.primaryColor || '#48BFE3');
+  }, [save?.worldVersion, save?.shipConfig.primaryColor, save]);
 
   const handleCreateCoopRoom = useCallback(
     (pilotName: string) => {
@@ -435,6 +605,8 @@ export default function App() {
 
   const handleLeaveCoopRoom = useCallback(() => {
     coopClientRef.current?.leaveRoom();
+    remoteAlliesRef.current.clear();
+    setRemoteAlliesSummary([]);
     notify('Вы вышли из кооп-комнаты (Соло-режим).', 4000);
   }, [notify]);
 
@@ -1042,7 +1214,11 @@ export default function App() {
           planets: sys.planets.map((pl) => (pl.id === prev.currentPlanetId ? updater(pl) : pl)),
         };
       });
-      return { ...prev, galaxy: nextGalaxy };
+      return {
+        ...prev,
+        worldVersion: (prev.worldVersion ?? 0) + 1,
+        galaxy: nextGalaxy,
+      };
     });
   }, []);
 
@@ -1098,6 +1274,8 @@ export default function App() {
         return prev;
       }
       const nextLvl = curLvl + 1;
+      const nextCap = Math.round(found.planet.storageCap + 6);
+      const nextVer = (prev.worldVersion ?? 0) + 1;
       notify(
         `Колония на «${found.planet.name}» улучшена до Ур.${nextLvl}/4! Добыча ускорена, склад расширен.`,
       );
@@ -1110,22 +1288,31 @@ export default function App() {
                   ? {
                       ...pl,
                       colonyLevel: nextLvl,
-                      storageCap: Math.round(pl.storageCap + 6),
+                      storageCap: nextCap,
                     }
                   : pl,
               ),
             }
           : sys,
       );
+      broadcastWorldEvent({
+        kind: 'colony_upgrade',
+        systemId: found.system.id,
+        planetId: found.planet.id,
+        colonyLevel: nextLvl,
+        storageCap: nextCap,
+        worldVersion: nextVer,
+      });
       return {
         ...prev,
+        worldVersion: nextVer,
         money: paid.nextMoney,
         credits: paid.nextMoney,
         resources: paid.nextResources,
         galaxy: nextGalaxy,
       };
     });
-  }, [notify]);
+  }, [notify, broadcastWorldEvent]);
 
   const handleRefuelAtColony = useCallback(() => {
     setSave((prev) => {
@@ -1209,9 +1396,11 @@ export default function App() {
           planets: updatedPlanets,
         };
       });
+      const nextVer = (prev.worldVersion ?? 0) + 1;
       const progressed = grantShipProgress(
         {
           ...prev,
+          worldVersion: nextVer,
           money: nextMoney,
           credits: nextMoney,
           resources: addResources(prev.resources, { [resType]: 5 }),
@@ -1220,13 +1409,20 @@ export default function App() {
         240,
         45,
       );
+      broadcastWorldEvent({
+        kind: 'planet_capture',
+        systemId: found.system.id,
+        planetId: found.planet.id,
+        empireName: `Империя ${prev.species}`,
+        worldVersion: nextVer,
+      });
       notify(
         `ПЛАНЕТА «${pName}» ЗАХВАЧЕНА! (+✦ 750, +5 ${RESOURCE_META[resType].shortName}, +240 XP)`,
         6500,
       );
       return progressed.nextSave;
     });
-  }, [notify]);
+  }, [notify, broadcastWorldEvent]);
 
   const handleKillEnemyReward = useCallback(
     (shipClass: EnemyShipClass, name: string, planetResource: ResourceType) => {
@@ -1293,11 +1489,18 @@ export default function App() {
         const race = FACTION_CATALOG[factionId];
         const nextRels = setFactionRelation(prev.factionRelations, factionId, 'war');
         const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
+        const nextVer = (prev.worldVersion ?? 0) + 1;
+        broadcastWorldEvent({
+          kind: 'diplomacy_change',
+          factionId,
+          relation: 'war',
+          worldVersion: nextVer,
+        });
         notify(`Внимание! «${race.name}» объявила вам ВОЙНУ во всех своих системах!`, 6000);
-        return { ...prev, factionRelations: nextRels, galaxy: nextGalaxy };
+        return { ...prev, worldVersion: nextVer, factionRelations: nextRels, galaxy: nextGalaxy };
       });
     },
-    [notify],
+    [notify, broadcastWorldEvent],
   );
 
   const handleMakeAlliance = useCallback(
@@ -1312,9 +1515,17 @@ export default function App() {
         }
         const nextRels = setFactionRelation(prev.factionRelations, factionId, 'allied');
         const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
+        const nextVer = (prev.worldVersion ?? 0) + 1;
+        broadcastWorldEvent({
+          kind: 'diplomacy_change',
+          factionId,
+          relation: 'allied',
+          worldVersion: nextVer,
+        });
         notify(`Заключён СОЮЗ с «${race.name}»! Все их системы теперь дружественны.`, 5500);
         return {
           ...prev,
+          worldVersion: nextVer,
           money: paid.nextMoney,
           credits: paid.nextMoney,
           resources: paid.nextResources,
@@ -1323,7 +1534,7 @@ export default function App() {
         };
       });
     },
-    [notify],
+    [notify, broadcastWorldEvent],
   );
 
   const handlePayTruce = useCallback(
@@ -1338,9 +1549,17 @@ export default function App() {
         }
         const nextRels = setFactionRelation(prev.factionRelations, factionId, 'neutral');
         const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
+        const nextVer = (prev.worldVersion ?? 0) + 1;
+        broadcastWorldEvent({
+          kind: 'diplomacy_change',
+          factionId,
+          relation: 'neutral',
+          worldVersion: nextVer,
+        });
         notify(`Перемирие с «${race.name}»! Их флоты прекратили огонь во всех системах.`, 5500);
         return {
           ...prev,
+          worldVersion: nextVer,
           money: paid.nextMoney,
           credits: paid.nextMoney,
           resources: paid.nextResources,
@@ -1349,7 +1568,7 @@ export default function App() {
         };
       });
     },
-    [notify],
+    [notify, broadcastWorldEvent],
   );
 
   const handleSellResource = useCallback(
@@ -1593,34 +1812,42 @@ export default function App() {
       if (!prev) return prev;
       const nextRels = resetAllWarsToNeutral(prev.factionRelations);
       const nextGalaxy = syncGalaxyOwnersWithRelations(prev.galaxy, nextRels);
-      return { ...prev, factionRelations: nextRels, galaxy: nextGalaxy };
+      const nextVer = (prev.worldVersion ?? 0) + 1;
+      broadcastWorldEvent({ kind: 'diplomacy_change', resetAllWars: true, worldVersion: nextVer });
+      return { ...prev, worldVersion: nextVer, factionRelations: nextRels, galaxy: nextGalaxy };
     });
     notify('Dev: все войны сброшены до нейтралитета со всеми расами!');
-  }, [notify]);
+  }, [notify, broadcastWorldEvent]);
 
   const handleDevRaisePlanetT = useCallback(() => {
     spaceAudio.playVictory();
     handleUpdateCurrentPlanet((prev) => {
       const targetT = Math.min(3, prev.tScore + 1) as 0 | 1 | 2 | 3;
       const distForT = targetT === 3 ? 0.08 : targetT === 2 ? 0.36 : 0.65;
-      const nextFlora = Math.max(prev.floraSlots, targetT);
-      const nextCreature = Math.max(prev.creatureSlots, targetT);
+      const nextFlora = Math.min(3, Math.max(prev.floraSlots, targetT));
+      const nextCreature = Math.min(3, Math.max(prev.creatureSlots, targetT));
+      const nextT = computePlanetTScore(distForT, distForT * 0.5, nextFlora, nextCreature);
+      broadcastWorldEvent({
+        kind: 'planet_terraform',
+        systemId: prev.systemId,
+        planetId: prev.id,
+        temperature: distForT,
+        atmosphere: distForT * 0.5,
+        tScore: nextT,
+        floraSlots: nextFlora,
+        creatureSlots: nextCreature,
+      });
       return {
         ...prev,
         temperature: distForT,
         atmosphere: distForT * 0.5,
-        floraSlots: Math.min(3, nextFlora),
-        creatureSlots: Math.min(3, nextCreature),
-        tScore: computePlanetTScore(
-          distForT,
-          distForT * 0.5,
-          Math.min(3, nextFlora),
-          Math.min(3, nextCreature),
-        ),
+        floraSlots: nextFlora,
+        creatureSlots: nextCreature,
+        tScore: nextT,
       };
     });
     notify('Dev: био-уровень текущей планеты повышен!');
-  }, [handleUpdateCurrentPlanet, notify]);
+  }, [handleUpdateCurrentPlanet, broadcastWorldEvent, notify]);
 
   const handleDevUpgradeShip = useCallback(() => {
     spaceAudio.playVictory();
@@ -2015,6 +2242,10 @@ export default function App() {
               tech={save.tech}
               squadCount={save.squad.length}
               isCoopActive={isCoopActive}
+              remoteAlliesRef={remoteAlliesRef}
+              incomingCombatEventsRef={incomingCombatEventsRef}
+              onEmitAllyState={handleEmitAllyState}
+              onEmitWorldEvent={broadcastWorldEvent}
               factionRelations={save.factionRelations}
               hudVisibility={hudVisibility}
               onUpdatePlanet={handleUpdateCurrentPlanet}
@@ -2056,6 +2287,9 @@ export default function App() {
               maxFuel={maxFuel}
               tech={save.tech}
               factionRelations={save.factionRelations}
+              isCoopActive={isCoopActive}
+              remoteAllies={remoteAlliesSummary}
+              onEmitAllyState={handleEmitAllyState}
               onWarpToSystem={handleWarpToSystem}
               onDescendToPlanet={handleDescendToPlanet}
               onOpenDiplomacy={(fid) => setDiplomacyFactionId(fid ?? null)}
