@@ -278,9 +278,18 @@ export interface ShipComputedStats {
 
 export type AnimalArchetype = 'monkey' | 'snake' | 'bird' | 'crab' | 'mammoth' | 'deer';
 export type NativeRaceType = 'tribal' | 'horned' | 'aquatic' | 'crystalline';
+export type FloraArchetype =
+  | 'pine'
+  | 'broadleaf'
+  | 'palm'
+  | 'bio_tree'
+  | 'crystal_spire'
+  | 'coral_tree'
+  | 'fern_bush'
+  | 'bush';
 
 export function getSpeciesArchetypeLabel(
-  speciesType?: AnimalArchetype | NativeRaceType,
+  speciesType?: AnimalArchetype | NativeRaceType | FloraArchetype,
 ): string {
   switch (speciesType) {
     case 'monkey':
@@ -303,6 +312,22 @@ export function getSpeciesArchetypeLabel(
       return 'Амфибия';
     case 'crystalline':
       return 'Кристальный';
+    case 'pine':
+      return 'Хвойное';
+    case 'broadleaf':
+      return 'Лиственное';
+    case 'palm':
+      return 'Пальма';
+    case 'bio_tree':
+      return 'Био-дерево';
+    case 'crystal_spire':
+      return 'Кристалл';
+    case 'coral_tree':
+      return 'Коралл';
+    case 'fern_bush':
+      return 'Папоротник';
+    case 'bush':
+      return 'Кустарник';
     default:
       return '';
   }
@@ -315,7 +340,7 @@ export interface CargoItem {
   biome: PlanetBiome;
   color: string;
   secondaryColor?: string;
-  speciesType?: AnimalArchetype | NativeRaceType;
+  speciesType?: AnimalArchetype | NativeRaceType | FloraArchetype;
   sizeScale?: number;
   count: number;
 }
@@ -339,7 +364,7 @@ export interface PlanetSurfaceEntity {
   lon: number;
   color: string;
   secondaryColor?: string;
-  speciesType?: AnimalArchetype | NativeRaceType;
+  speciesType?: AnimalArchetype | NativeRaceType | FloraArchetype;
   sizeScale?: number;
   /** Элитная усиленная вышка на диких/нейтральных планетах (крупнее, больше HP, залп 2-4 снаряда) */
   isEliteTower?: boolean;

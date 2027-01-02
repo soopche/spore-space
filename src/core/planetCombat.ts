@@ -124,6 +124,7 @@ export interface CombatProjectile {
   isMissile?: boolean;
   isHeavyRocket?: boolean;
   isNeutralTowerShot?: boolean;
+  isEliteOrb?: boolean;
   blastRadius?: number;
   stunDurationSec?: number;
   targetId?: string | null;
@@ -681,31 +682,60 @@ export function stepOrbitalShips(
   return { nextShips, newProjectiles };
 }
 
-/** Создаёт выстрел ПВО-башни снизу вверх с поверхности планеты по кораблю игрока */
+/**
+ * Вычисляет точку упреждения по текущему вектору скорости цели (для умного наведения ПВО и башен).
+ * При неподвижной цели возвращает точную позицию цели.
+ */
+export function computeLeadInterceptPoint(
+  origin: Vec3Like,
+  targetPos: Vec3Like,
+  targetVel: Vec3Like | null | undefined,
+  projectileSpeed: number,
+  leadFactor = 0.72,
+): Vec3Like {
+  if (!targetVel || projectileSpeed <= 0.05) {
+    return { x: targetPos.x, y: targetPos.y, z: targetPos.z };
+  }
+  const speedSq =
+    targetVel.x * targetVel.x + targetVel.y * targetVel.y + targetVel.z * targetVel.z;
+  if (speedSq < 0.01) {
+    return { x: targetPos.x, y: targetPos.y, z: targetPos.z };
+  }
+  const dist = vLen(vSub(targetPos, origin));
+  const leadSec = Math.min(1.35, Math.max(0, dist / projectileSpeed)) * leadFactor;
+  return vAdd(targetPos, vScale(targetVel, leadSec));
+}
+
+/** Создаёт выстрел ПВО-башни снизу вверх с поверхности планеты по кораблю игрока (крупный плазменный шар с упреждением) */
 export function createSurfaceAAProjectile(
   id: string,
   originSurfacePos: Vec3Like,
   playerPos: Vec3Like,
   damage: number,
   color = '#FF9F1C',
+  playerVel?: Vec3Like | null,
 ): CombatProjectile {
-  const dir = vNorm(vSub(playerPos, originSurfacePos));
-  const boltSpeed = 24;
+  const boltSpeed = 26;
+  const aimPoint = computeLeadInterceptPoint(originSurfacePos, playerPos, playerVel, boltSpeed, 0.65);
+  const dir = vNorm(vSub(aimPoint, originSurfacePos));
   return {
     id,
     from: 'surface_aa',
-    pos: vAdd(originSurfacePos, vScale(dir, 1.1)),
+    pos: vAdd(originSurfacePos, vScale(dir, 1.45)),
     vel: vScale(dir, boltSpeed),
     damage,
     color,
-    radius: 0.52,
-    ttl: 3.2,
+    radius: 0.86,
+    ttl: 3.6,
   };
 }
 
 /**
- * Создаёт ответный веерный залп (1..4 уклонимых энерго-снарядов) заброшенной вышки на нейтральной планете.
- * Скорость снарядов умеренная (15.5..17.5 ед/с), чтобы игрок мог красиво уклониться манёвром WASD/Shift!
+ * Создаёт опасный ответный залп (1..4 крупных светящихся энерго-шаров) нейтральной / заброшенной башни.
+ * - Использует упреждение по скорости корабля (playerVel).
+ * - Шаблон веера гарантирует: 1-й шар ВСЕГДА летит строго по прямой в точку прицеливания (включая залп ×2:
+ *   1 шар прямо в игрока + 1 шар под углом вбок!), чтобы стоящий на месте корабль гарантированно получал попадание,
+ *   а уклонение требовало активного манёвра / форсажа Shift!
  */
 export function createNeutralTowerVolley(
   idPrefix: string,
@@ -713,9 +743,16 @@ export function createNeutralTowerVolley(
   playerPos: Vec3Like,
   salvoCount: number,
   isElite: boolean,
+  playerVel?: Vec3Like | null,
+  volleyIndex = 0,
 ): CombatProjectile[] {
   const count = Math.max(1, Math.min(4, Math.floor(salvoCount || 1)));
-  const baseDir = vNorm(vSub(playerPos, originSurfacePos));
+  const boltSpeed = isElite ? 24.5 : 21.5;
+  const damage = isElite ? 22 : 16;
+  const orbRadius = isElite ? 1.28 : 1.08;
+
+  const aimPoint = computeLeadInterceptPoint(originSurfacePos, playerPos, playerVel, boltSpeed, 0.72);
+  const baseDir = vNorm(vSub(aimPoint, originSurfacePos));
   const surfUp = vNorm(originSurfacePos);
   let sideAxis = vCross(baseDir, surfUp);
   if (vLen(sideAxis) < 0.05) {
@@ -724,30 +761,43 @@ export function createNeutralTowerVolley(
   sideAxis = vNorm(sideAxis);
   const altAxis = vNorm(vCross(sideAxis, baseDir));
 
-  const boltSpeed = isElite ? 17.5 : 15.8;
-  const damage = isElite ? 16 : 12;
-  const spreadStep = count >= 4 ? 0.12 : 0.145;
-  const projectiles: CombatProjectile[] = [];
+  const sideSign = Math.abs(Math.floor(volleyIndex)) % 2 === 0 ? 1 : -1;
+  const spreadStep = count >= 4 ? 0.145 : 0.175;
 
-  for (let i = 0; i < count; i++) {
-    const offset = count === 1 ? 0 : i - (count - 1) / 2;
-    const pitchJitter = count >= 3 && i % 2 === 1 ? 0.045 : count >= 3 ? -0.025 : 0;
-    const shotDir = vNorm(
-      vAdd(
-        vAdd(baseDir, vScale(sideAxis, offset * spreadStep)),
-        vScale(altAxis, pitchJitter),
-      ),
-    );
+  // Строгий шаблон: индекс 0 ВСЕГДА = 0 (прямой выстрел в цель!), остальные — фланговые веерные шары
+  const lateralOffsets: number[] =
+    count === 1
+      ? [0]
+      : count === 2
+        ? [0, sideSign * spreadStep]
+        : count === 3
+          ? [0, -spreadStep, spreadStep]
+          : [0, sideSign * spreadStep, -sideSign * spreadStep, sideSign * spreadStep * 1.72];
+
+  const projectiles: CombatProjectile[] = [];
+  for (let i = 0; i < lateralOffsets.length; i++) {
+    const latOff = lateralOffsets[i];
+    const pitchJitter = i === 0 ? 0 : count >= 3 ? (i % 2 === 1 ? 0.032 : -0.022) : 0;
+    const shotDir =
+      i === 0
+        ? baseDir
+        : vNorm(
+            vAdd(
+              vAdd(baseDir, vScale(sideAxis, latOff)),
+              vScale(altAxis, pitchJitter),
+            ),
+          );
     projectiles.push({
       id: `${idPrefix}_${i}`,
       from: 'surface_aa',
-      pos: vAdd(originSurfacePos, vScale(shotDir, 1.35)),
+      pos: vAdd(originSurfacePos, vScale(shotDir, 1.85)),
       vel: vScale(shotDir, boltSpeed),
       damage,
-      color: isElite ? '#FF3D71' : '#FFB703',
-      radius: isElite ? 0.72 : 0.58,
-      ttl: 4.4,
+      color: isElite ? '#FF3D71' : '#FF9F1C',
+      radius: orbRadius,
+      ttl: 4.6,
       isNeutralTowerShot: true,
+      isEliteOrb: isElite,
     });
   }
   return projectiles;

@@ -2,7 +2,11 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { PlanetData, ShipConfig } from '../core/spaceContract';
 import type { ShipTechLevels } from '../core/spaceEconomy';
-import { createPlanetCanvasTexture } from '../three/planetTextures';
+import {
+  createDisplacedPlanetGeometry,
+  createPlanetCanvasTexture,
+} from '../three/planetTextures';
+import { PlanetWaterLayer } from '../three/planetTerrain3D';
 import { animateShipThrusters, buildSpaceshipMesh } from '../three/shipModel';
 import {
   createStarfieldPoints,
@@ -53,25 +57,26 @@ export const TitleOrbitScene: React.FC<TitleOrbitSceneProps> = ({ planet, shipCo
     const stars = createStarfieldPoints(isSoftwareGl ? 650 : 1200, 60, 180);
     scene.add(stars);
 
-    const planetTex = createPlanetCanvasTexture(
-      planet,
-      isSoftwareGl ? 256 : 512,
-      isSoftwareGl ? 128 : 256,
-      4,
-    );
+    const planetTex = createPlanetCanvasTexture(planet, 512, 256, 4);
+    const planetGroup = new THREE.Group();
+    planetGroup.position.set(-4.5, -5.8, -6.5);
+    scene.add(planetGroup);
+
     const planetMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(7.2, 36, 28),
+      createDisplacedPlanetGeometry(planet, 7.2, 48, 32),
       new THREE.MeshStandardMaterial({
         map: planetTex,
-        roughness: 0.72,
-        metalness: 0.08,
+        roughness: 0.78,
+        metalness: 0.06,
       }),
     );
-    planetMesh.position.set(-4.5, -5.8, -6.5);
-    scene.add(planetMesh);
+    planetGroup.add(planetMesh);
+
+    const waterLayer = new PlanetWaterLayer(planet, 7.2, 40, 28);
+    planetGroup.add(waterLayer.mesh);
 
     const atmoMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(7.55, 28, 20),
+      new THREE.SphereGeometry(7.65, 28, 20),
       new THREE.MeshBasicMaterial({
         color: '#48BFE3',
         transparent: true,
@@ -79,7 +84,7 @@ export const TitleOrbitScene: React.FC<TitleOrbitSceneProps> = ({ planet, shipCo
         side: THREE.BackSide,
       }),
     );
-    atmoMesh.position.copy(planetMesh.position);
+    atmoMesh.position.copy(planetGroup.position);
     scene.add(atmoMesh);
 
     const ship = buildSpaceshipMesh(shipConfig, tech);
@@ -98,7 +103,8 @@ export const TitleOrbitScene: React.FC<TitleOrbitSceneProps> = ({ planet, shipCo
     window.addEventListener('resize', handleResize);
 
     const stopLoop = startPacedLoop(renderer, isSoftwareGl, (dt, elapsed) => {
-      planetMesh.rotation.y += dt * 0.06;
+      planetGroup.rotation.y += dt * 0.06;
+      waterLayer.tick(dt, elapsed);
       stars.rotation.y += dt * 0.008;
       ship.rotation.y = Math.PI * 0.28 + Math.sin(elapsed * 0.45) * 0.35;
       ship.rotation.z = Math.sin(elapsed * 0.7) * 0.08;
@@ -110,6 +116,7 @@ export const TitleOrbitScene: React.FC<TitleOrbitSceneProps> = ({ planet, shipCo
     return () => {
       stopLoop();
       window.removeEventListener('resize', handleResize);
+      waterLayer.dispose();
       planetTex.dispose();
       disposeObject3D(scene);
       bundle.dispose();

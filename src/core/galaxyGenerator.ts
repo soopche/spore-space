@@ -15,6 +15,11 @@ import {
 } from './spaceContract';
 import { getColonyStorageCap, getPlanetResourceType } from './spaceEconomy';
 import { FACTION_CATALOG, SpaceFactionId } from './spaceFactions';
+import {
+  findDryLandLatLon,
+  pickInteractiveFloraSpec,
+  type PlanetTerrainParams,
+} from './planetTerrain';
 
 export interface BiomeMeta {
   id: PlanetBiome;
@@ -504,25 +509,48 @@ function generateSurfaceEntities(
   tScore: number,
   climateRing: number,
   isHomeworld: boolean,
+  terrainParams: PlanetTerrainParams,
   rng: () => number,
 ): PlanetSurfaceEntity[] {
-  const meta = BIOME_META[biome];
   const entities: PlanetSurfaceEntity[] = [];
 
-  const floraCount = sizeClass === 'giant' ? 6 : sizeClass === 'small' ? 3 : 4;
-  const creatureCount = sizeClass === 'giant' ? 6 : sizeClass === 'small' ? 3 : 5;
+  // Интерактивная флора (Слой B — захватывается лучом [2] и высаживается [5]):
+  // на Родной планете расставляем 10 разнообразных деревьев и кустов по краям долины (центр у Столицы оставляем просторным!)
+  const floraCount = isHomeworld
+    ? 10
+    : sizeClass === 'giant'
+      ? 9
+      : sizeClass === 'small'
+        ? 5
+        : 7;
+  const creatureCount = isHomeworld ? 5 : sizeClass === 'giant' ? 6 : sizeClass === 'small' ? 3 : 5;
 
   for (let i = 0; i < floraCount; i++) {
-    const lat = i === 0 ? 0.28 : (rng() - 0.5) * 2.1;
-    const lon = i === 0 ? 0.2 : (rng() - 0.5) * Math.PI * 2;
+    let prefLat: number;
+    let prefLon: number;
+    if (isHomeworld) {
+      // Обрамляем просторную поляну вокруг Столицы (lat=0.25, lon=0.40) на расстоянии 0.24..0.52 рад,
+      // чтобы центральная долина была свободна для ручной засадки игроком.
+      const ringAng = (i / floraCount) * Math.PI * 2 + 0.32;
+      const ringDist = i < 6 ? 0.27 + (i % 2) * 0.08 : 0.44 + (i % 3) * 0.08;
+      prefLat = 0.25 + Math.sin(ringAng) * ringDist;
+      prefLon = 0.4 + Math.cos(ringAng) * ringDist;
+    } else {
+      prefLat = i === 0 ? 0.28 : (rng() - 0.5) * 1.95;
+      prefLon = i === 0 ? 0.2 : (rng() - 0.5) * Math.PI * 2;
+    }
+    const { lat, lon } = findDryLandLatLon(terrainParams, prefLat, prefLon, rng);
+    const spec = pickInteractiveFloraSpec(biome, i);
     entities.push({
       id: `${planetId}-flora-${i}`,
       kind: 'flora',
-      name: meta.floraNames[i % meta.floraNames.length],
+      name: spec.name,
       lat,
       lon,
-      color: meta.landLow,
-      sizeScale: Number((0.95 + rng() * 0.45).toFixed(2)),
+      color: spec.color,
+      secondaryColor: spec.secondaryColor,
+      speciesType: spec.archetype,
+      sizeScale: Number((0.92 + rng() * 0.42).toFixed(2)),
       collected: false,
       hp: 30,
       maxHp: 30,
@@ -530,12 +558,27 @@ function generateSurfaceEntities(
   }
 
   // Разнообразные животные (обезьяны, змеи, птицы, крабы, крупные мамонты, олени) + разный размер!
-  const speciesOffset = Math.floor(rng() * ANIMAL_SPECIES_POOL.length);
+  const speciesOffset = isHomeworld ? 0 : Math.floor(rng() * ANIMAL_SPECIES_POOL.length);
   for (let i = 0; i < creatureCount; i++) {
-    const lat =
-      i === 0 ? 0.3 : i === 1 ? 0.19 : i === 2 ? 0.14 : (rng() - 0.5) * 1.9;
-    const lon =
-      i === 0 ? 0.27 : i === 1 ? 0.48 : i === 2 ? 0.34 : (rng() - 0.5) * Math.PI * 2;
+    const prefLat = isHomeworld
+      ? 0.25 + Math.sin(i * 1.25 + 0.4) * 0.23
+      : i === 0
+        ? 0.3
+        : i === 1
+          ? 0.19
+          : i === 2
+            ? 0.14
+            : (rng() - 0.5) * 1.85;
+    const prefLon = isHomeworld
+      ? 0.4 + Math.cos(i * 1.25 + 0.4) * 0.25
+      : i === 0
+        ? 0.27
+        : i === 1
+          ? 0.48
+          : i === 2
+            ? 0.34
+            : (rng() - 0.5) * Math.PI * 2;
+    const { lat, lon } = findDryLandLatLon(terrainParams, prefLat, prefLon, rng);
     const spec = ANIMAL_SPECIES_POOL[(speciesOffset + i) % ANIMAL_SPECIES_POOL.length];
     const scale = Number(
       (spec.minScale + rng() * (spec.maxScale - spec.minScale)).toFixed(2),
@@ -566,8 +609,9 @@ function generateSurfaceEntities(
     const raceOffset = Math.floor(rng() * NATIVE_RACE_POOL.length);
     for (let i = 0; i < nativeCount; i++) {
       const raceSpec = NATIVE_RACE_POOL[(raceOffset + i) % NATIVE_RACE_POOL.length];
-      const lat = i === 0 ? 0.24 : i === 1 ? 0.34 : (rng() - 0.5) * 1.4;
-      const lon = i === 0 ? 0.33 : i === 1 ? 0.22 : (rng() - 0.5) * Math.PI * 2;
+      const prefLat = i === 0 ? 0.24 : i === 1 ? 0.34 : (rng() - 0.5) * 1.4;
+      const prefLon = i === 0 ? 0.33 : i === 1 ? 0.22 : (rng() - 0.5) * Math.PI * 2;
+      const { lat, lon } = findDryLandLatLon(terrainParams, prefLat, prefLon, rng);
       entities.push({
         id: `${planetId}-native-${i}`,
         kind: 'native',
@@ -587,8 +631,9 @@ function generateSurfaceEntities(
 
   const relicCount = sizeClass === 'giant' ? 3 : 2;
   for (let i = 0; i < relicCount; i++) {
-    const lat = i === 0 ? 0.34 : (rng() - 0.5) * 1.6;
-    const lon = i === 0 ? 0.48 : (rng() - 0.5) * Math.PI * 2;
+    const prefLat = i === 0 ? 0.36 : (rng() - 0.5) * 1.5;
+    const prefLon = i === 0 ? 0.54 : (rng() - 0.5) * Math.PI * 2;
+    const { lat, lon } = findDryLandLatLon(terrainParams, prefLat, prefLon, rng);
     entities.push({
       id: `${planetId}-relic-${i}`,
       kind: 'relic',
@@ -623,7 +668,7 @@ function generateSurfaceEntities(
 
   const citadelLat = 0.32;
   const citadelLon = 0.38;
-  const ringSpan = sizeClass === 'small' ? 0.24 : sizeClass === 'giant' ? 0.085 : 0.145;
+  const ringSpan = sizeClass === 'small' ? 0.30 : sizeClass === 'giant' ? 0.125 : 0.19;
 
   for (let i = 0; i < turretCount; i++) {
     let lat: number;
@@ -647,23 +692,27 @@ function generateSurfaceEntities(
         maxHp: baseRaceTurretHp,
       });
     } else {
-      // Дикая/нейтральная заброшенная вышка: ГОРАЗДО крепче, пассивна до 1-го выстрела,
-      // а иногда попадается КРУПНАЯ элитная мега-вышка с залпом 2-3-4 уклонимых снарядов!
-      lat = i === 0 ? 0.3 : i === 1 ? 0.16 : (rng() - 0.5) * 1.5;
-      lon = i === 0 ? 0.26 : i === 1 ? 0.44 : (rng() - 0.5) * Math.PI * 2;
+      // Дикая/нейтральная заброшенная вышка: серьёзно усилена (×5 прочности!), пассивна до 1-го выстрела,
+      // а усиленные мега-вышки бьют крупными опасными энерго-шарами (2–4 в залпе)!
+      const prefLat = i === 0 ? 0.3 : i === 1 ? 0.16 : (rng() - 0.5) * 1.5;
+      const prefLon = i === 0 ? 0.26 : i === 1 ? 0.44 : (rng() - 0.5) * Math.PI * 2;
+      const pos = findDryLandLatLon(terrainParams, prefLat, prefLon, rng);
+      lat = pos.lat;
+      lon = pos.lon;
       const isElite = (i === 1 && sizeClass !== 'small') || rng() < 0.42;
-      const salvoCount = isElite ? 2 + Math.floor(rng() * 3) : 1; // 2, 3 или 4 снаряда!
-      const towerHp = isElite
+      const salvoCount = isElite ? 2 + Math.floor(rng() * 3) : 1; // 2, 3 или 4 энерго-шара!
+      const baseTowerHp = isElite
         ? Math.round(520 + salvoCount * 65 + (sizeClass === 'giant' ? 120 : 0))
         : Math.round(290 + (sizeClass === 'giant' ? 90 : sizeClass === 'small' ? 0 : 40));
-      const towerScale = isElite ? Number((1.52 + salvoCount * 0.09).toFixed(2)) : 1.15;
+      const towerHp = baseTowerHp * 5; // ×5 здоровья для грозных нейтральных/заброшенных башен!
+      const towerScale = isElite ? Number((1.62 + salvoCount * 0.08).toFixed(2)) : 1.28;
 
       entities.push({
         id: `${planetId}-turret-${i}`,
         kind: 'turret',
         name: isElite
-          ? `Усиленная древняя вышка (×${salvoCount})`
-          : 'Заброшенная боевая вышка',
+          ? `Тяжёлая древняя башня (×${salvoCount})`
+          : 'Заброшенная боевая башня',
         lat,
         lon,
         color: isElite ? '#FF3D71' : '#F59E0B',
@@ -688,16 +737,23 @@ function generatePOIs(
   sizeClass: PlanetSizeClass,
   factionId: SpaceFactionId | null,
   isHomeworld: boolean,
+  terrainParams: PlanetTerrainParams,
   rng: () => number,
 ): PlanetPOI[] {
   const qMeta = QUEST_META[questType];
+  const mainPos = findDryLandLatLon(
+    terrainParams,
+    isHomeworld ? -0.35 : (rng() - 0.5) * 1.3,
+    isHomeworld ? -0.85 : (rng() - 0.5) * Math.PI * 2,
+    rng,
+  );
   const pois: PlanetPOI[] = [
     {
       id: `${planetId}-poi-main`,
       kind: qMeta.poiKind,
       name: qMeta.poiTitle,
-      lat: (rng() - 0.5) * 1.3,
-      lon: (rng() - 0.5) * Math.PI * 2,
+      lat: mainPos.lat,
+      lon: mainPos.lon,
       cleared: isHomeworld,
       hp: 150,
       maxHp: 150,
@@ -733,24 +789,34 @@ function generatePOIs(
 
     for (let b = 0; b < baseCount; b++) {
       const angleStep = (b / Math.max(1, baseCount)) * Math.PI * 2;
+      const pos =
+        b === 0
+          ? { lat: 0.32, lon: 0.38 }
+          : findDryLandLatLon(
+              terrainParams,
+              Math.sin(angleStep * 1.5) * 0.72 + (rng() - 0.5) * 0.25,
+              angleStep - Math.PI,
+              rng,
+            );
       pois.push({
         id: `${planetId}-poi-base-${b}`,
         kind: 'enemy_base',
         name: b === 0 ? `Цитадель ${raceName}` : `Аванпост ${raceName} #${b + 1}`,
-        lat: b === 0 ? 0.32 : Math.sin(angleStep * 1.5) * 0.72 + (rng() - 0.5) * 0.25,
-        lon: b === 0 ? 0.38 : angleStep - Math.PI,
+        lat: pos.lat,
+        lon: pos.lon,
         cleared: false,
         hp: baseHp,
         maxHp: baseHp,
       });
     }
   } else {
+    const bossPos = findDryLandLatLon(terrainParams, -0.45, -1.4, rng);
     pois.push({
       id: `${planetId}-poi-boss`,
       kind: 'boss_lair',
       name: 'Аномальная зона',
-      lat: -0.45,
-      lon: -1.4,
+      lat: bossPos.lat,
+      lon: bossPos.lon,
       cleared: false,
       hp: 120,
       maxHp: 120,
@@ -897,6 +963,15 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
       const resourceType = isHomeworld ? 'green' : getPlanetResourceType(biome, sizeClass, pSeed);
       const storageCap = getColonyStorageCap(sizeClass);
 
+      const terrainParams: PlanetTerrainParams = {
+        seed: pSeed,
+        biome,
+        temperature: Number(temperature.toFixed(2)),
+        atmosphere: Number(atmosphere.toFixed(2)),
+        tScore,
+        isHomeworld,
+      };
+
       const pois = generatePOIs(
         planetId,
         questType,
@@ -904,6 +979,7 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         sizeClass,
         planetFactionId,
         isHomeworld,
+        terrainParams,
         pRng,
       );
 
@@ -942,8 +1018,8 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
         hasRings: !isHomeworld && (sizeClass === 'giant' || (p >= 1 && pRng() > 0.64)),
         ringColor: pRng() > 0.5 ? '#E8B878' : '#7CE2FF',
         owner: planetOwner,
-        temperature: Number(temperature.toFixed(2)),
-        atmosphere: Number(atmosphere.toFixed(2)),
+        temperature: terrainParams.temperature,
+        atmosphere: terrainParams.atmosphere,
         tScore,
         floraSlots,
         creatureSlots,
@@ -966,6 +1042,7 @@ export function generateGalaxy(speciesName: string, masterSeed = 202603): StarSy
           tScore,
           climateRing,
           isHomeworld,
+          terrainParams,
           pRng,
         ),
       });

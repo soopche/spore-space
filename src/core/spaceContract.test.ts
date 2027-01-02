@@ -70,8 +70,10 @@ import {
   applyDamageToEnemyShip,
   applyDamageToPlayerVitals,
   computeCityBaseDamageMultiplier,
+  computeLeadInterceptPoint,
   createNeutralTowerVolley,
   createPlayerMissileProjectile,
+  createSurfaceAAProjectile,
   getPlanetFlightProfile,
   getTotalWavesForPlanet,
   getWaveShipCount,
@@ -82,6 +84,7 @@ import {
   stepOrbitalShips,
   tickPlayerVitalsRegen,
 } from './planetCombat';
+import { applySharedWorldEvent } from '../multiplayer/spaceWorldSync';
 import {
   STAGE2_HOME_URL,
   STAGE4_QUESTS_URL,
@@ -993,28 +996,85 @@ test('Biosphere boosts terraforming T-score, missiles hit harder & stun 1s, neut
   assert.equal(steppedStun.newProjectiles.length, 0, 'stunned enemy ship must not fire');
   assert.ok((steppedStun.nextShips[0].stunTimer ?? 0) < 1.0 && (steppedStun.nextShips[0].stunTimer ?? 0) > 0.7);
 
-  // 3. Нейтральные заброшенные вышки (усиленная прочность + элитные залпы 2..4 уклоняемых снарядов)
-  const volley3 = createNeutralTowerVolley(
-    'nt_test',
-    { x: 0, y: 40, z: 0 },
-    { x: 0, y: 52, z: 10 },
-    3,
-    true,
+  // 3. Нейтральные заброшенные вышки (×5 здоровья + крупные опасные энерго-шары с прямым выстрелом + упреждением!)
+  const origin = { x: 0, y: 40, z: 0 };
+  const playerPos = { x: 0, y: 52, z: 10 };
+  const toPlayer = {
+    x: playerPos.x - origin.x,
+    y: playerPos.y - origin.y,
+    z: playerPos.z - origin.z,
+  };
+  const toPlayerLen = Math.hypot(toPlayer.x, toPlayer.y, toPlayer.z);
+  const directDir = {
+    x: toPlayer.x / toPlayerLen,
+    y: toPlayer.y / toPlayerLen,
+    z: toPlayer.z / toPlayerLen,
+  };
+
+  // Залп ×2: 1-й энерго-шар летит СТРОГО по прямой в стоящего игрока, 2-й — под углом вбок (чередуя стороны!)
+  const volley2A = createNeutralTowerVolley('nt_2a', origin, playerPos, 2, true, null, 0);
+  const volley2B = createNeutralTowerVolley('nt_2b', origin, playerPos, 2, true, null, 1);
+  assert.equal(volley2A.length, 2);
+  assert.equal(volley2B.length, 2);
+  const normVel = (v: { x: number; y: number; z: number }) => {
+    const l = Math.hypot(v.x, v.y, v.z);
+    return { x: v.x / l, y: v.y / l, z: v.z / l };
+  };
+  const dot = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) =>
+    a.x * b.x + a.y * b.y + a.z * b.z;
+
+  assert.ok(
+    dot(normVel(volley2A[0].vel), directDir) > 0.9999,
+    '2-orb volley shot #0 must fly dead-center straight at stationary player',
   );
-  assert.equal(volley3.length, 3);
-  for (const shot of volley3) {
-    assert.equal(shot.isNeutralTowerShot, true);
-    const speed = Math.hypot(shot.vel.x, shot.vel.y, shot.vel.z);
-    assert.ok(speed >= 14 && speed <= 18.5, `tower shot speed ${speed} should be dodgeable`);
+  assert.ok(
+    dot(normVel(volley2A[1].vel), directDir) < 0.995,
+    '2-orb volley shot #1 must angle to the flank',
+  );
+  assert.ok(
+    volley2A[1].vel.x * volley2B[1].vel.x < 0,
+    '2-orb volley flank side should alternate across volleyIndex 0 vs 1',
+  );
+
+  // Залп ×3 и ×4: все энерго-шары крупные (radius >= 1.2), быстрые и включают прямой выстрел по центру
+  for (const cnt of [1, 3, 4]) {
+    const v = createNeutralTowerVolley(`nt_${cnt}`, origin, playerPos, cnt, true);
+    assert.equal(v.length, cnt);
+    assert.ok(
+      dot(normVel(v[0].vel), directDir) > 0.9999,
+      `${cnt}-orb volley shot #0 must fly dead-center straight at stationary player`,
+    );
+    for (const shot of v) {
+      assert.equal(shot.isNeutralTowerShot, true);
+      assert.equal(shot.isEliteOrb, true);
+      assert.ok(shot.radius >= 1.2, `elite orb radius ${shot.radius} should be large (>= 1.2)`);
+      const speed = Math.hypot(shot.vel.x, shot.vel.y, shot.vel.z);
+      assert.ok(speed >= 23 && speed <= 26, `elite orb speed ${speed} should be fast and dangerous`);
+    }
   }
 
-  // 4. Разнообразные архетипы животных, размеры, элитные нейтральные вышки и местные жители только на лучших планетах
+  // Упреждение по вектору скорости корабля (playerVel)
+  const leadPt = computeLeadInterceptPoint(origin, playerPos, { x: 14, y: 0, z: 0 }, 24.5);
+  assert.ok(leadPt.x > playerPos.x + 2, 'lead targeting must shift aim ahead of moving player');
+  const leadVolley = createNeutralTowerVolley('nt_lead', origin, playerPos, 2, false, { x: 14, y: 0, z: 0 }, 0);
+  assert.ok(leadVolley[0].vel.x > 3, 'lead-targeted orb must aim ahead in +X');
+  assert.ok(leadVolley[0].radius >= 1.0, 'standard neutral orb radius should be >= 1.0');
+
+  const aaOrb = createSurfaceAAProjectile('aa_lead', origin, playerPos, 14, '#FF9F1C', { x: 12, y: 0, z: 0 });
+  assert.ok(aaOrb.radius >= 0.8, 'surface AA orb radius should be enlarged');
+  assert.ok(aaOrb.vel.x > 2, 'surface AA orb should lead moving player');
+
+  // 4. Разнообразные архетипы животных, размеры, ×5 здоровья нейтральных башен и местные жители только на лучших планетах
   const galaxy = generateGalaxy('Огненный Плавник');
   const seenArchetypes = new Set<string>();
   const seenNativeRaces = new Set<string>();
   let largeAnimalFound = false;
   let wildTowerCount = 0;
   let eliteWildTowerCount = 0;
+  let sampleWildPlanetId = '';
+  let sampleWildSystemId = '';
+  let sampleWildTurretId = '';
+  let sampleWildTurretMaxHp = 0;
 
   for (const sys of galaxy) {
     for (const pl of sys.planets) {
@@ -1036,17 +1096,66 @@ test('Biosphere boosts terraforming T-score, missiles hit harder & stun 1s, neut
         }
         if (ent.kind === 'turret' && pl.owner === 'wild') {
           wildTowerCount += 1;
-          assert.ok(ent.maxHp >= 280, `wild abandoned tower must have strong HP (${ent.maxHp})`);
+          // ×5 здоровья относительно базовых 290..380 (>= 1450) и элитных 650..900 (>= 3250)!
+          assert.ok(ent.maxHp >= 1450, `wild abandoned tower must have 5x HP (${ent.maxHp} >= 1450)`);
+          assert.equal(ent.hp, ent.maxHp, 'wild tower starts at full 5x HP');
           assert.equal(ent.provoked, false, 'wild tower starts passive until hit');
+          if (!sampleWildTurretId) {
+            sampleWildSystemId = sys.id;
+            sampleWildPlanetId = pl.id;
+            sampleWildTurretId = ent.id;
+            sampleWildTurretMaxHp = ent.maxHp;
+          }
           if (ent.isEliteTower) {
             eliteWildTowerCount += 1;
-            assert.ok(ent.maxHp >= 500, `elite tower HP ${ent.maxHp} >= 500`);
+            assert.ok(ent.maxHp >= 3250, `elite tower 5x HP ${ent.maxHp} >= 3250`);
             assert.ok((ent.salvoCount ?? 1) >= 2 && (ent.salvoCount ?? 1) <= 4);
           }
         }
       }
     }
   }
+
+  // 5. Проверка MQTT-синхронизации урона по усиленной 5x башне (частичный урон <40% HP + уничтожение)
+  const testSave = createDefaultTestSave();
+  testSave.galaxy = galaxy;
+  const hitTo35Pct = Math.round(sampleWildTurretMaxHp * 0.65);
+  const partialRes = applySharedWorldEvent(testSave, {
+    kind: 'turret_damage',
+    systemId: sampleWildSystemId,
+    planetId: sampleWildPlanetId,
+    entityId: sampleWildTurretId,
+    damage: hitTo35Pct,
+    provoked: true,
+    stunDurationSec: 1.0,
+  });
+  assert.equal(partialRes.changed, true);
+  const damagedEnt = partialRes.nextSave.galaxy
+    .flatMap((s) => s.planets)
+    .find((p) => p.id === sampleWildPlanetId)
+    ?.surfaceEntities.find((e) => e.id === sampleWildTurretId);
+  assert.ok(damagedEnt, 'damaged wild turret must exist');
+  assert.equal(damagedEnt!.provoked, true, 'synced turret damage must mark provoked=true');
+  assert.equal(damagedEnt!.collected, false, 'partially damaged 5x turret must remain alive');
+  assert.ok(
+    damagedEnt!.hp / damagedEnt!.maxHp < 0.4,
+    'synced partial damage should cross <40% HP threshold for smoke/sparks state',
+  );
+
+  const killRes = applySharedWorldEvent(partialRes.nextSave, {
+    kind: 'turret_damage',
+    systemId: sampleWildSystemId,
+    planetId: sampleWildPlanetId,
+    entityId: sampleWildTurretId,
+    damage: sampleWildTurretMaxHp,
+    provoked: true,
+  });
+  const deadEnt = killRes.nextSave.galaxy
+    .flatMap((s) => s.planets)
+    .find((p) => p.id === sampleWildPlanetId)
+    ?.surfaceEntities.find((e) => e.id === sampleWildTurretId);
+  assert.equal(deadEnt?.hp, 0);
+  assert.equal(deadEnt?.collected, true, 'destroyed turret must sync collected=true across co-op peers');
 
   const homeNatives = galaxy[0].planets[0].surfaceEntities.filter((e) => e.kind === 'native');
   assert.ok(homeNatives.length >= 2, 'homeworld should have local inhabitants');
